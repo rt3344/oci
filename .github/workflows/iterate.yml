@@ -77,6 +77,10 @@ env:
   CI_RUN_BUDGET_WINDOW_SECONDS: ${{ vars.CI_RUN_BUDGET_WINDOW_SECONDS || '43200' }}
   CI_RUN_BUDGET_TAIL_MARGIN_SECONDS: ${{ vars.CI_RUN_BUDGET_TAIL_MARGIN_SECONDS || '120' }}
   CI_RUN_BUDGET_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_MIN_START_SECONDS || '600' }}
+  # R3912: allow a round to start up to 30 minutes before the exact budget
+  # capacity time, absorbing GitHub scheduled-workflow delays (watchdog ticks
+  # can be 40+ minutes late). Set the repo variable to 0 for strict waiting.
+  CI_RUN_BUDGET_EARLY_START_SECONDS: ${{ vars.CI_RUN_BUDGET_EARLY_START_SECONDS || '1800' }}
   # R3186: restore prefers the release package when it is at least as fresh as
   # the env-sync branch (R2904).  Carrying the release env for up to 12h made
   # that comparison always choose the branch, paying a ~226s clone every round.
@@ -122,10 +126,13 @@ jobs:
               if budget_out=$(bash .github/scripts/run-budget.sh check 2>&1); then
                 printf '%s\n' "$budget_out" | grep -v '^ledger=' || true
                 bavail=$(printf '%s\n' "$budget_out" | sed -n 's/^available=//p' | tail -1)
+                bearly=$(printf '%s\n' "$budget_out" | sed -n 's/^early_seconds=//p' | tail -1)
                 if [ "$bavail" = "false" ]; then
                   budget_blocked=true
                   bnext=$(printf '%s\n' "$budget_out" | sed -n 's/^next_at=//p' | tail -1)
                   echo "::notice::12h run budget exhausted; skipping this run (next availability epoch=${bnext:-unknown})"
+                elif [ "${bearly:-0}" -gt 0 ] 2>/dev/null; then
+                  echo "::notice::12h run budget is within the early-start window (early=${bearly}s); starting this run"
                 fi
               else
                 printf '%s\n' "$budget_out" | grep -v '^ledger=' || true
@@ -620,7 +627,7 @@ jobs:
           rc=$?
           printf '%s\n' "$out" | grep -v '^ledger=' || true
           field() { printf '%s\n' "$out" | sed -n "s/^$1=//p" | tail -1; }
-          avail=""; btoken=""; bstart=""; ballow=""; bdeadline=""; bnext=""; berror="false"
+          avail=""; btoken=""; bstart=""; ballow=""; bdeadline=""; bnext=""; bearly=""; berror="false"
           if [ "$rc" = "0" ]; then
             avail=$(field available)
             btoken=$(field token)
@@ -628,6 +635,7 @@ jobs:
             ballow=$(field allowance)
             bdeadline=$(field deadline)
             bnext=$(field next_at)
+            bearly=$(field early_seconds)
           else
             avail="false"
             berror="true"
@@ -643,9 +651,10 @@ jobs:
             echo "allowance=$ballow"
             echo "deadline=$bdeadline"
             echo "next_at=$bnext"
+            echo "early_seconds=${bearly:-0}"
             echo "error=$berror"
           } >> "$GITHUB_OUTPUT"
-          echo "reserved budget: available=$avail allowance=${ballow:-0}s start=${bstart:-?} deadline=${bdeadline:-?} next_at=${bnext:-?} error=$berror"
+          echo "reserved budget: available=$avail allowance=${ballow:-0}s start=${bstart:-?} deadline=${bdeadline:-?} next_at=${bnext:-?} early=${bearly:-0}s error=$berror"
 
       - name: Mark previous round card as relayed
         # R2861（运营者：「ci结束时发ci结束提示，重启后改为

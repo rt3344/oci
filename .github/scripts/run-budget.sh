@@ -21,6 +21,16 @@
 # at reserve time (--current, default --now): a very slow checkout/self-test
 # phase fails closed as a clean budget hold instead of running with zero time.
 #
+# CI_RUN_BUDGET_EARLY_START_SECONDS (default 0; production 1800) lets a round
+# start up to that many seconds before the exact next_at. This absorbs GitHub
+# scheduled-workflow delays: the watchdog tick that sees capacity 15 minutes
+# away may start now instead of waiting for the next tick, which may be 40+
+# minutes late. The early grant is not free: the reservation counts the early
+# window plus the normal allowance, so the rolling window can exceed the cap
+# by at most the early amount until that early start ages out. Callers log
+# early_seconds so the tradeoff is observable. Set the knob to 0 to restore
+# the strict wait-for-capacity behavior.
+#
 # Usage:
 #   run-budget.sh check    [--repo owner/repo] [--now epoch]
 #   run-budget.sh reserve  [--repo owner/repo] [--now epoch] [--current epoch] [--token id]
@@ -38,6 +48,7 @@ LIMIT="${CI_RUN_BUDGET_LIMIT_SECONDS:-3600}"
 WINDOW="${CI_RUN_BUDGET_WINDOW_SECONDS:-43200}"
 MARGIN="${CI_RUN_BUDGET_TAIL_MARGIN_SECONDS:-120}"
 MIN_START="${CI_RUN_BUDGET_MIN_START_SECONDS:-600}"
+EARLY="${CI_RUN_BUDGET_EARLY_START_SECONDS:-0}"
 REPO="${GITHUB_REPOSITORY:-}"
 NOW_ARG="${CI_RUN_BUDGET_NOW:-}"
 CUR_ARG=""
@@ -83,6 +94,9 @@ case "$MIN_START" in ''|*[!0-9]*) MIN_START=600 ;; esac
 _min_max=$((LIMIT - MARGIN - 1))
 [ "$_min_max" -lt 0 ] && _min_max=0
 if [ "$MIN_START" -gt "$_min_max" ]; then MIN_START="$_min_max"; fi
+case "$EARLY" in ''|*[!0-9]*) EARLY=0 ;; esac
+# Borrowing more than one full limit could hide an unbounded overrun.
+[ "$EARLY" -gt "$LIMIT" ] && EARLY="$LIMIT"
 
 case "$NOW_ARG" in
   ''|*[!0-9]*) NOW=$(date +%s) ;;
@@ -140,6 +154,7 @@ AWK_OUT="$(
     -v window="$WINDOW" \
     -v margin="$MARGIN" \
     -v min_start="$MIN_START" \
+    -v early="$EARLY" \
     -v cur="$CUR" \
     -v tok_arg="$TOKEN" \
     -v st_arg="$START_ARG" \
@@ -169,6 +184,23 @@ AWK_OUT="$(
       else lo = mid + 1
     }
     return lo
+  }
+  # R3912: return how many seconds early a round may start (0 = not early).
+  # Only used when the window has no capacity right now; requires the first
+  # future capacity time to be inside the early window and to have a viable
+  # allowance there. Sets early_next_at/early_rem for the reserve deadline.
+  function early_lead(    nx2, rem2) {
+    early_next_at = 0
+    early_rem = 0
+    if (avail || early <= 0) return 0
+    nx2 = calc_next_at()
+    if (nx2 <= now || nx2 - now > early) return 0
+    rem2 = limit - usage_at(nx2)
+    if (rem2 < 0) rem2 = 0
+    if (rem2 <= margin + min_start) return 0
+    early_next_at = nx2
+    early_rem = rem2
+    return nx2 - now
   }
   BEGIN {
     n = 0
@@ -210,32 +242,46 @@ AWK_OUT="$(
     allowance = 0
     start_out = 0
     deadline = 0
+    early_seconds = 0
 
     if (mode == "reserve") {
       used = usage_at(now)
       rem = limit - used
       if (rem < 0) rem = 0
       avail = (rem > margin + min_start) ? 1 : 0
-      if (avail) {
+      # R3912: a delayed schedule tick may see capacity only a few minutes
+      # away. Start now, but make the run deadline the same one a normal
+      # reservation at next_at would get. The early window is included in the
+      # worst-case reservation, so the ledger still records the borrow.
+      lead = early_lead()
+      if (lead > 0) {
+        avail = 1
+        early_seconds = lead
+        allowance = lead + early_rem
+        start_out = now
+        deadline = early_next_at + early_rem - margin
+      }
+      if (avail && early_seconds == 0) {
         allowance = rem
         start_out = now
         deadline = now + rem - margin
-        # A job whose pre-reserve setup (checkout/self-tests/clone) already
-        # consumed the runway must not start restore/OpenCode and overrun the
-        # ledger with setup time; fail closed as a normal budget hold. There is
-        # no exact future time to advertise here (the running window slides
-        # directly), so next_at stays 0 and the watchdog 10min tick retries.
-        if (cur >= deadline) {
-          avail = 0
-          runway_short = 1
-        }
+      }
+      # A job whose pre-reserve setup (checkout/self-tests/clone) already
+      # consumed the runway must not start restore/OpenCode and overrun the
+      # ledger with setup time; fail closed as a normal budget hold. There is
+      # no exact future time to advertise here (the running window slides
+      # directly), so next_at stays 0 and the watchdog 10min tick retries.
+      if (avail && cur >= deadline) {
+        avail = 0
+        runway_short = 1
+        early_seconds = 0
       }
       if (avail) {
         # Worst-case reservation: counts as a full allowance until finalized.
         n++
         tk[n] = tok_arg
         st[n] = now
-        en[n] = now + rem
+        en[n] = now + allowance
         used = usage_at(now)
         rem = 0
       }
@@ -276,11 +322,21 @@ AWK_OUT="$(
       rem = limit - used
       if (rem < 0) rem = 0
       avail = (rem > margin + min_start) ? 1 : 0
+      lead = early_lead()
+      if (lead > 0) {
+        avail = 1
+        early_seconds = lead
+      }
     } else {
       used = usage_at(now)
       rem = limit - used
       if (rem < 0) rem = 0
       avail = (rem > margin + min_start) ? 1 : 0
+      lead = early_lead()
+      if (lead > 0) {
+        avail = 1
+        early_seconds = lead
+      }
     }
 
     next_at = 0
@@ -297,6 +353,8 @@ AWK_OUT="$(
     print "used=" used
     print "remaining=" rem
     print "next_at=" next_at
+    print "early_seconds=" early_seconds
+    print "early_limit=" early
     print "limit=" limit
     print "window=" window
     print "margin=" margin
