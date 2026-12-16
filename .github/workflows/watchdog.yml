@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
   actions: write
 
 env:
@@ -29,7 +29,43 @@ env:
   CI_RUN_BUDGET_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_MIN_START_SECONDS || '600' }}
 
 jobs:
+  sync:
+    # R3941: CI 真源在 sessions `opencode/ci`。每次 watchdog tick 先把受管
+    # 路径（iterate.yml、scripts、docs、opencode.json）同步到 oci main；校验
+    # 失败或目标不干净时 sync.sh 保留 last-good 并退出非 0。读 sessions 用
+    # CROSS_PAT，推 oci 用本 workflow 的 GITHUB_TOKEN（contents: write）。
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out ci repo
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: ci-repo
+          fetch-depth: 0
+      - name: Check out sessions CI source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.SESSIONS_REPO || 'Hi0721yep/ocs' }}
+          token: ${{ secrets.CROSS_PAT }}
+          ref: main
+          path: ci-source
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Sync CI source into oci
+        env:
+          SRC: ${{ github.workspace }}/ci-source/opencode/ci
+          DEST: ${{ github.workspace }}/ci-repo
+        run: |
+          set -uo pipefail
+          if ! bash "$SRC/sync.sh"; then
+            echo "::error::CI source sync failed; oci keeps last-good managed files, watchdog dispatch still runs"
+            exit 1
+          fi
+
   watchdog:
+    needs: sync
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
