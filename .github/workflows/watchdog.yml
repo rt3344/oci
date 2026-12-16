@@ -27,8 +27,6 @@ env:
   CI_RUN_BUDGET_WINDOW_SECONDS: ${{ vars.CI_RUN_BUDGET_WINDOW_SECONDS || '43200' }}
   CI_RUN_BUDGET_TAIL_MARGIN_SECONDS: ${{ vars.CI_RUN_BUDGET_TAIL_MARGIN_SECONDS || '120' }}
   CI_RUN_BUDGET_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_MIN_START_SECONDS || '600' }}
-  # R3912: same 30-minute early-start allowance as iterate.yml.
-  CI_RUN_BUDGET_EARLY_START_SECONDS: ${{ vars.CI_RUN_BUDGET_EARLY_START_SECONDS || '1800' }}
 
 jobs:
   watchdog:
@@ -101,10 +99,6 @@ jobs:
             bnext=$(printf '%s\n' "$budget_out" | sed -n 's/^next_at=//p' | tail -1)
             echo "::notice::rolling 12h run budget has no capacity yet (next availability epoch=${bnext:-unknown}); watchdog will retry on a later tick"
             exit 0
-          fi
-          bearly=$(printf '%s\n' "$budget_out" | sed -n 's/^early_seconds=//p' | tail -1)
-          if [ "${bearly:-0}" -gt 0 ] 2>/dev/null; then
-            echo "::notice::rolling 12h budget is within the early-start window (early=${bearly}s); dispatching now"
           fi
           echo "::notice::no iterate run in flight for >~10min; dispatching a successor"
           for attempt in 1 2 3; do

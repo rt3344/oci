@@ -6,9 +6,8 @@
 # shared by preflight, the round, failure_guard and the watchdog. This test
 # drives the real helper against a fake `gh` and a real temp ledger; it proves
 # reserve/finalize, conservative pending reservations, exact sliding-window
-# expiry, early-start admission within CI_RUN_BUDGET_EARLY_START_SECONDS,
-# ledger corruption/API fail-closed behavior, and the workflow wiring that
-# holds relay without pausing the loop.
+# expiry, ledger corruption/API fail-closed behavior, and the workflow wiring
+# that holds relay without pausing the loop.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 B="$HERE/run-budget.sh"
@@ -81,7 +80,6 @@ chmod +x "$TD/bin/gh"
 # Clean ambient budget configuration so each case is explicit.
 unset CI_RUN_BUDGET_LIMIT_SECONDS CI_RUN_BUDGET_WINDOW_SECONDS \
       CI_RUN_BUDGET_TAIL_MARGIN_SECONDS CI_RUN_BUDGET_MIN_START_SECONDS \
-      CI_RUN_BUDGET_EARLY_START_SECONDS \
       CI_RUN_BUDGET_LEDGER_VAR CI_RUN_BUDGET_NOW CI_RUN_BUDGET_TOKEN
 
 run_rb() {
@@ -94,13 +92,12 @@ run_rb() {
     CI_RUN_BUDGET_WINDOW_SECONDS="${WINDOW:-43200}" \
     CI_RUN_BUDGET_TAIL_MARGIN_SECONDS="${MARGIN:-120}" \
     CI_RUN_BUDGET_MIN_START_SECONDS="${MIN_START:-600}" \
-    CI_RUN_BUDGET_EARLY_START_SECONDS="${EARLY:-0}" \
     CI_RUN_BUDGET_LEDGER_VAR="${VARNAME:-CI_RUN_BUDGET_LEDGER}" \
     bash "$B" "$@"
 }
 set_state() { printf '%s' "$1" > "$TD/state"; }
 state_now() { cat "$TD/state" 2>/dev/null || true; }
-reset_case() { rm -f "$TD/state"; LIMIT=3600; WINDOW=43200; MARGIN=120; MIN_START=600; EARLY=0; VARNAME=CI_RUN_BUDGET_LEDGER; GH_GET_FAIL=0; GH_SET_FAIL=0; }
+reset_case() { rm -f "$TD/state"; LIMIT=3600; WINDOW=43200; MARGIN=120; MIN_START=600; VARNAME=CI_RUN_BUDGET_LEDGER; GH_GET_FAIL=0; GH_SET_FAIL=0; }
 
 # --- empty / missing ledger -------------------------------------------------
 reset_case
@@ -179,72 +176,25 @@ eq "min-start hold publishes next availability" "$(field "$out" next_at)" "14352
 out=$(run_rb check --now 143521 2>&1)
 eq "remaining 721s satisfies margin+min_start and launches" "$(field "$out" available)" "true"
 eq "min-start gate reports remaining allowance" "$(field "$out" remaining)" "721"
+
+# --- R3914: never start before the exact rolling-window edge ----------------
+# R3912 briefly admitted a round up to 30 minutes early and reserved
+# `lead + remaining_at_next_at`, which counts the still-active old usage twice
+# and can exceed the 12h limit by the lead. The operator requires the hard cap,
+# so capacity a few minutes away must still hold until next_at.
+reset_case
+set_state 'used:100000:103200'
+out=$(run_rb check --now 143221 2>&1)
+eq "capacity five minutes away is still held" "$(field "$out" available)" "false"
+eq "strict hold publishes the exact next availability" "$(field "$out" next_at)" "143521"
+ck "workflows do not configure an early-start allowance" \
+  "$(grep -q 'CI_RUN_BUDGET_EARLY_START_SECONDS' "$WF" "$WD" && echo 1 || echo 0)"
 reset_case
 LIMIT=3600 MARGIN=120 MIN_START=120
 set_state 'used:100000:103200'
 out=$(run_rb check --now 143400 2>&1)
 eq "custom min_start lowers the admission threshold" "$(field "$out" available)" "true"
 eq "custom min_start is reported" "$(field "$out" min_start)" "120"
-
-# --- R3912: early start within the configured grace window ------------------
-reset_case
-set_state 'used:100000:103200'
-EARLY=1800
-out=$(run_rb check --now 141721 2>&1)
-eq "early check at the 1800s edge is available" "$(field "$out" available)" "true"
-eq "early check reports the early seconds" "$(field "$out" early_seconds)" "1800"
-eq "early check reports the configured limit" "$(field "$out" early_limit)" "1800"
-eq "early check has no next_at wait" "$(field "$out" next_at)" "0"
-out=$(run_rb check --now 141720 2>&1)
-eq "one second before the early window still waits" "$(field "$out" available)" "false"
-eq "outside the early window next_at is still exact" "$(field "$out" next_at)" "143521"
-eq "outside the early window reports zero early seconds" "$(field "$out" early_seconds)" "0"
-out=$(run_rb reserve --now 141721 --token e1 2>&1); rc=$?
-eq "early reserve succeeds" "$rc" "0"
-eq "early reserve is available" "$(field "$out" available)" "true"
-eq "early reserve starts immediately" "$(field "$out" start)" "141721"
-eq "early reserve allowance covers early window plus normal runway" "$(field "$out" allowance)" "2521"
-eq "early reserve deadline matches a normal reservation at next_at" "$(field "$out" deadline)" "144122"
-eq "early reservation is recorded inclusively" "$(state_now)" "used:100000:103200;e1:141721:144242"
-eq "early reservation publishes the borrow" "$(field "$out" early_seconds)" "1800"
-eq "early reservation exhausts the current window" "$(field "$out" remaining)" "0"
-
-reset_case
-set_state 'used:100000:103200'
-EARLY=1800
-out=$(run_rb reserve --now 141721 --current 144122 --token e2 2>&1)
-eq "early reserve past its deadline is denied" "$(field "$out" available)" "false"
-eq "early runway hold reports zero early seconds" "$(field "$out" early_seconds)" "0"
-ck "early runway-denied reserve does not write the ledger" "$(! grep -q 'variable set' "$TD/gh.log" && echo 0 || echo 1)"
-out=$(run_rb reserve --now 141721 --current 144121 --token e3 2>&1)
-eq "early reserve just before its deadline is allowed" "$(field "$out" available)" "true"
-eq "early reserve keeps the same deadline" "$(field "$out" deadline)" "144122"
-
-reset_case
-set_state 'used:100000:103200'
-EARLY=1800
-out=$(run_rb finalize --now 141721 --token ghost --start 141721 --end 141721 2>&1)
-eq "finalize within the early window allows relay" "$(field "$out" available)" "true"
-eq "finalize reports the early seconds" "$(field "$out" early_seconds)" "1800"
-
-reset_case
-set_state 'used:100000:103200'
-EARLY=0
-out=$(run_rb check --now 141721 2>&1)
-eq "early disabled restores the strict wait" "$(field "$out" available)" "false"
-eq "early disabled reports zero early seconds" "$(field "$out" early_seconds)" "0"
-
-reset_case
-set_state 'used:100000:103200'
-EARLY=abc
-out=$(run_rb check --now 141721 2>&1)
-eq "non-numeric early knob falls back to zero" "$(field "$out" early_limit)" "0"
-eq "non-numeric early knob does not admit early" "$(field "$out" available)" "false"
-
-reset_case
-LIMIT=100 EARLY=99999
-out=$(run_rb reserve --now 200000 --token clamp 2>&1)
-eq "early knob is clamped to the limit" "$(field "$out" early_limit)" "100"
 
 # --- reserve runway check: pre-reserve setup already past deadline -----------
 reset_case
@@ -361,8 +311,6 @@ ck "iterate.yml defines the four 12h budget knobs with defaults 3600/43200/120/6
     && grep -qF "CI_RUN_BUDGET_TAIL_MARGIN_SECONDS: \${{ vars.CI_RUN_BUDGET_TAIL_MARGIN_SECONDS || '120' }}" "$WF" \
     && grep -qF "CI_RUN_BUDGET_MIN_START_SECONDS: \${{ vars.CI_RUN_BUDGET_MIN_START_SECONDS || '600' }}" "$WF" \
     && echo 0 || echo 1)"
-ck "iterate.yml enables the 30-minute early-start knob by default" \
-  "$(grep -qF "CI_RUN_BUDGET_EARLY_START_SECONDS: \${{ vars.CI_RUN_BUDGET_EARLY_START_SECONDS || '1800' }}" "$WF" && echo 0 || echo 1)"
 ck "self-test is registered in iterate.yml with a wall-clock cap" \
   "$(grep -qF 'timeout 300 bash .github/scripts/run-budget.test.sh' "$WF" && echo 0 || echo 1)"
 
@@ -381,8 +329,6 @@ checks.append(('preflight fails closed when ledger check fails',
                'run-budget check failed; skipping this run (fail-closed)' in pre))
 checks.append(('preflight forces verdict run=false when budget blocked',
                'if [ "$budget_blocked" = "true" ]; then\n            verdict="run=false"' in pre))
-checks.append(('preflight logs the early-start admission',
-               '12h run budget is within the early-start window' in pre))
 # Reserve must be after Acquire lock, before restore/OpenCode.
 checks.append(('Acquire lock precedes Reserve',
                s.index('- name: Acquire lock') < s.index('- name: Reserve rolling 12h run budget')))
@@ -392,9 +338,8 @@ res = s[s.index('- name: Reserve rolling 12h run budget'):s.index('- name: Mark 
 checks.append(('reserve skips smoke and requires lock', 'github.event.inputs.smoke != \'true\'' in res and "steps.lock.outputs.acquired == 'true'" in res))
 checks.append(('reserve anchors to job start PRE_OPENCODE_T0', 'job_start="${PRE_OPENCODE_T0:-}"' in res and '--now "$job_start"' in res))
 checks.append(('reserve passes actual current time for runway check', '--current "$now"' in res))
-checks.append(('reserve emits token/start/deadline/next_at/early_seconds/error outputs',
-               all(('echo "%s=' % k) in res for k in ('available', 'token', 'start', 'allowance', 'deadline', 'next_at', 'early_seconds', 'error'))))
-checks.append(('reserve logs the early borrow', 'early=${bearly:-0}s' in res))
+checks.append(('reserve emits token/start/deadline/next_at/error outputs',
+               all(('echo "%s=' % k) in res for k in ('available', 'token', 'start', 'allowance', 'deadline', 'next_at', 'error'))))
 checks.append(('Run OpenCode receives CI_RUN_BUDGET_DEADLINE',
                'CI_RUN_BUDGET_DEADLINE: ${{ steps.run_budget.outputs.deadline }}' in s))
 # Restore / select / OpenCode are all gated on budget availability.
@@ -432,13 +377,11 @@ checks.append(('watchdog configures the same budget knobs',
                    "CI_RUN_BUDGET_LIMIT_SECONDS: ${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS || '3600' }}",
                    'CI_RUN_BUDGET_WINDOW_SECONDS: ${{ vars.CI_RUN_BUDGET_WINDOW_SECONDS || \'43200\' }}',
                    'CI_RUN_BUDGET_TAIL_MARGIN_SECONDS: ${{ vars.CI_RUN_BUDGET_TAIL_MARGIN_SECONDS || \'120\' }}',
-                   'CI_RUN_BUDGET_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_MIN_START_SECONDS || \'600\' }}',
-                   'CI_RUN_BUDGET_EARLY_START_SECONDS: ${{ vars.CI_RUN_BUDGET_EARLY_START_SECONDS || \'1800\' }}'))))
+                   'CI_RUN_BUDGET_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_MIN_START_SECONDS || \'600\' }}'))))
 wd = open(sys.argv[2], encoding='utf-8').read()
 checks.append(('watchdog checks out the budget helper from main', 'uses: actions/checkout@v4' in wd and 'ref: main' in wd))
 checks.append(('watchdog budget check precedes dispatch', wd.index('run-budget.sh check') < wd.index('gh workflow run iterate.yml')))
-checks.append(('watchdog skips dispatch when capacity is beyond the early window', 'rolling 12h run budget has no capacity yet' in wd and 'watchdog will retry' in wd))
-checks.append(('watchdog logs the early-start dispatch', 'rolling 12h budget is within the early-start window' in wd))
+checks.append(('watchdog skips dispatch while budget exhausted', 'rolling 12h run budget has no capacity yet' in wd and 'watchdog will retry' in wd))
 tail = wd[wd.index('# R3911: a budget hold'):]
 checks.append(('watchdog budget branch never sets CI_LOOP_PAUSED', 'CI_LOOP_PAUSED --body true' not in tail))
 # run-opencode deadline helper wiring.

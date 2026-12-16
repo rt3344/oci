@@ -80,9 +80,7 @@ token:start_epoch:end_epoch;token:start_epoch:end_epoch;...
   也不增加 `CI_FAIL_STREAK`。
 - `watchdog.yml` 每 10 分钟照常检查；预算检查在 dispatch 之前。容量不足时
   打印 `next_at` 并跳过本次 dispatch，不产生新 run；窗口释放后下一次 tick
-  自动 dispatch，恢复循环。R3912 起若 `next_at` 落在
-  `CI_RUN_BUDGET_EARLY_START_SECONDS`（生产 1800s）窗口内，该 tick 会提前
-  dispatch，见 `2026-12-16-ci-run-budget-early-start.md`。
+  自动 dispatch，恢复循环。
 - 一轮正常结束但结算后预算不足时，`failure_guard` 通过统一的
   `emit_allow_relay` 抑制接力，输出 `budget_limit=true` 与
   `budget_resume_at/next_at`；停止卡标题为「⏳ CI 运行预算已用尽」，正文给出
@@ -123,7 +121,6 @@ token:start_epoch:end_epoch;token:start_epoch:end_epoch;...
 | `CI_RUN_BUDGET_WINDOW_SECONDS` | `43200` | 滚动窗口长度（12 小时） |
 | `CI_RUN_BUDGET_TAIL_MARGIN_SECONDS` | `120` | 截止时间前留给收尾/上传波动的余量；`>= limit` 时钳制为 `limit-1` |
 | `CI_RUN_BUDGET_MIN_START_SECONDS` | `600` | 启动新轮所需的最小剩余额度（覆盖前置阶段，避免零时间空轮）；过大时钳制为 `limit-margin-1` |
-| `CI_RUN_BUDGET_EARLY_START_SECONDS` | `0`（生产 `1800`） | 在 `next_at` 之前最多提前多少秒开跑，吸收 GitHub 定时任务延迟；`0` 恢复严格等待，见 R3912 文档 |
 
 脚本读取的 `CI_RUN_BUDGET_LEDGER_VAR`（默认 `CI_RUN_BUDGET_LEDGER`）只是
 账本变量名，一般无需修改。非数字配置回退默认值；`check/reserve` 输出中会
@@ -131,12 +128,13 @@ token:start_epoch:end_epoch;token:start_epoch:end_epoch;...
 
 ## 已知口径
 
+- R3914 起只按 `next_at` 严格等待，撤回 R3912 的提前 30 分钟开跑；提前
+  预留会重复计入尚未滑出的旧用量并突破 1 小时上限，原因见
+  `2026-12-16-ci-run-budget-strict-wait.md`。
 - 账本记录的是“本轮从 job 起点到 failure_guard 起点 + 60s”的活跃区间；
   relay 之后的 snapshot 后台等待等收尾与实际 job 结束的差值由 tail margin 和
-  60s credit 保守覆盖，不追求秒级精确。所有预留按最坏情况计入。默认
-  `CI_RUN_BUDGET_EARLY_START_SECONDS=0` 时宁可少跑也不超过 1 小时上限；
-  生产启用 1800s 提前开跑后，滚动窗口最多超出上限一个 early 窗口，详见
-  `2026-12-16-ci-run-budget-early-start.md`。
+  60s credit 保守覆盖，不追求秒级精确。所有预留按最坏情况计入，宁可少跑也
+  不超过 1 小时上限。
 - `smoke` 是操作者一次性探针，绕过预算且不接力、不写生产变量。
 - 手动 `workflow_dispatch` 仍受非 smoke 的预算门控；若处于预算 hold，请等待
   watchdog 自动恢复（或窗口释放后手动 dispatch）。

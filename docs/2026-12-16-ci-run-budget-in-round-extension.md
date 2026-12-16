@@ -2,6 +2,11 @@
 
 日期：2026-12-16
 
+> 状态（R3914）：**未实现**。当前生产仍是 R3911/R3914 的固定 deadline。
+> 设计里的 `extend` 只允许使用 `usage_at(now)` 已经滑出的额度，且续期后
+> 任意滚动窗口必须仍 `<= limit`；不得提前借未来额度。实现前必须补齐
+> `run-budget.test.sh` 与 `runtime-deadline.test.sh` 的超支负例。
+
 ## 问题
 
 R3911/R3912 的预算是“预约制”：`reserve` 时把当时的 `remaining` 一次性
