@@ -1,0 +1,36 @@
+name: branch-tests
+
+# R3915: 开发流程改为“先在非 main 分支上让 CI 跑全量离线测试，绿了再合 main”。
+# 任意非 main 分支的 push 自动触发本 workflow；它只读、无 secrets、不跑
+# OpenCode 循环，也不记入 iterate 的滚动 12h 预算账本。
+# 见 docs/2026-12-16-branch-ci-development.md。
+on:
+  push:
+    branches-ignore:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: branch-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  self-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out branch
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Show tested revision
+        run: |
+          set -euo pipefail
+          echo "event=${GITHUB_EVENT_NAME} ref=${GITHUB_REF_NAME} sha=${GITHUB_SHA}"
+          git log -1 --oneline
+      # 自动发现全部 *.test.sh；新增测试不用改 workflow，也不会漏跑。
+      - name: Run all offline self-tests
+        run: bash .github/scripts/run-self-tests.sh

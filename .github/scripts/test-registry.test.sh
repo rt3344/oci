@@ -88,6 +88,31 @@ done
 ck "state-heavy tests source the shared fixtures${not_adopted:+ (inline:${not_adopted})}" \
   "$([ -z "$not_adopted" ] && echo 0 || echo 1)"
 
+# R3915: 分支开发流程。非 main 分支 push 必须自动跑全量离线 self-test；
+# 该 workflow 只读、无 secrets，直接调用 run-self-tests.sh 自动发现所有
+# *.test.sh，所以分支 CI 不会漏掉未登记到 iterate.yml 的新测试。
+ROOT="$(cd "$HERE/../.." && pwd)"
+BRANCH_WF="$ROOT/.github/workflows/branch-tests.yml"
+BRANCH_RUNNER="$HERE/run-self-tests.sh"
+ck "branch-tests workflow exists" "$([ -f "$BRANCH_WF" ] && echo 0 || echo 1)"
+ck "branch self-test runner exists" "$([ -f "$BRANCH_RUNNER" ] && echo 0 || echo 1)"
+branch_push=0
+if [ -f "$BRANCH_WF" ] \
+  && grep -qE '^  push:' "$BRANCH_WF" \
+  && grep -qE '^ +branches-ignore:' "$BRANCH_WF" \
+  && grep -qE '^ +- +main$' "$BRANCH_WF"; then
+  branch_push=0
+else
+  branch_push=1
+fi
+ck "branch-tests triggers on non-main pushes only" "$branch_push"
+grep -qF 'bash .github/scripts/run-self-tests.sh' "$BRANCH_WF" 2>/dev/null
+ck "branch-tests runs the shared runner" "$?"
+grep -qF 'secrets.' "$BRANCH_WF" 2>/dev/null
+ck "branch-tests uses no repository secrets" "$([ $? -ne 0 ] && echo 0 || echo 1)"
+grep -qF '*.test.sh' "$BRANCH_RUNNER" 2>/dev/null
+ck "branch runner discovers every self-test automatically" "$?"
+
 if [ "$fail" -ne 0 ]; then
   echo "test-registry: FAIL"
   exit 1
