@@ -72,9 +72,10 @@ env:
   SESSIONS_REPO: ${{ vars.SESSIONS_REPO }}
   SESSIONS_DIR: /home/runner/work/sessions
   TARGETS_DIR: /home/runner/work/targets
-  # R3911: rolling 12h run-time budget (default 3600s active per 43200s).
+  # R3916: gradual run-time budget: 3600s cap, recovers 1/12 of elapsed wall
+  # time (idle or running); no hardcoded 12h window.
   CI_RUN_BUDGET_LIMIT_SECONDS: ${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS || '3600' }}
-  CI_RUN_BUDGET_WINDOW_SECONDS: ${{ vars.CI_RUN_BUDGET_WINDOW_SECONDS || '43200' }}
+  CI_RUN_BUDGET_RECOVERY_DIVISOR: ${{ vars.CI_RUN_BUDGET_RECOVERY_DIVISOR || '12' }}
   CI_RUN_BUDGET_TAIL_MARGIN_SECONDS: ${{ vars.CI_RUN_BUDGET_TAIL_MARGIN_SECONDS || '120' }}
   CI_RUN_BUDGET_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_MIN_START_SECONDS || '600' }}
   # R3186: restore prefers the release package when it is at least as fresh as
@@ -146,7 +147,7 @@ jobs:
         run: |
           set -uo pipefail
           verdict="run=true"
-          # R3911: gate the round on the rolling 12h run budget BEFORE the
+          # R3916: gate the round on the gradual-recovery run budget BEFORE the
           # stale-code guard can dispatch a replacement. Exhausted budget is a
           # normal wait (watchdog checks again every 10 min) and must not pause
           # the loop. Smoke is a one-off operator probe and bypasses the limit.
@@ -159,7 +160,7 @@ jobs:
                 if [ "$bavail" = "false" ]; then
                   budget_blocked=true
                   bnext=$(printf '%s\n' "$budget_out" | sed -n 's/^next_at=//p' | tail -1)
-                  echo "::notice::12h run budget exhausted; skipping this run (next availability epoch=${bnext:-unknown})"
+                  echo "::notice::run budget has no capacity yet; skipping this run (next availability epoch=${bnext:-unknown})"
                 fi
               else
                 printf '%s\n' "$budget_out" | grep -v '^ledger=' || true
@@ -536,8 +537,8 @@ jobs:
         # relaying another idle run. Fake probes + fake clock; wiring is locked.
         run: timeout 300 bash .github/scripts/idle-session-check.test.sh
 
-      - name: Self-test rolling 12h run budget
-        # R3911: active CI time is capped at 1h in any rolling 12h window.
+      - name: Self-test gradual-recovery run budget
+        # R3916: 3600s cap, recovery 1/12 of elapsed time (idle or running).
         # Offline fake gh + ledger: reserve/finalize, crash-conservative pending
         # interval, exact sliding expiry, malformed/API fail-closed, and the
         # workflow/watchdog wiring that holds relay without pausing the loop.
@@ -657,12 +658,12 @@ jobs:
         run: |
           echo "acquired=true" >> "$GITHUB_OUTPUT"
 
-      - name: Reserve rolling 12h run budget
+      - name: Reserve run budget (gradual recovery)
         id: run_budget
-        # R3911: reserve before the expensive restore/select/engine phase. The
-        # reservation counts worst-case (full remaining allowance) until
-        # failure_guard finalizes the actual interval; a killed runner therefore
-        # cannot bypass the cap. Unavailable here skips the round cleanly and
+        # R3916: reserve before the expensive restore/select/engine phase. The
+        # reservation counts worst-case (max gross duration fundable by the
+        # remaining allowance) until failure_guard finalizes the actual interval;
+        # a killed runner therefore cannot bypass the cap. Unavailable here skips the round cleanly and
         # lets failure_guard emit the budget stop card without pausing the loop.
         if: always() && github.event.inputs.smoke != 'true' && steps.lock.outputs.acquired == 'true'
         env:
@@ -877,7 +878,7 @@ jobs:
         env:
           SESSIONS_DIR: /home/runner/work/sessions
           TARGETS_DIR: /home/runner/work/targets
-          # R3911: absolute deadline from the rolling 12h budget reservation.
+          # R3916: absolute deadline from the gradual-recovery reservation.
           CI_RUN_BUDGET_DEADLINE: ${{ steps.run_budget.outputs.deadline }}
           TG_BRIDGE_FORCE_SERVE: "1"
           # R2895: the in-run hot-switch completion card uses the same
@@ -1009,7 +1010,7 @@ jobs:
           # R3911: finalize the reservation with the actual active interval
           # (reserve start -> post-open phase) before ANY branch below can exit
           # early. This both refunds unused allowance and decides whether the
-          # rolling 12h budget permits a relay. Missing state fails closed.
+          # gradual-recovery budget permits a relay. Missing state fails closed.
           budget_in="${R2651_BUDGET_AVAILABLE:-}"
           budget_token="${R2651_BUDGET_TOKEN:-}"
           budget_start="${R2651_BUDGET_START:-}"
@@ -1139,7 +1140,7 @@ jobs:
               budget_limit=true
               budget_resume_at="$budget_next_at"
               if [ "$budget_error" = "true" ]; then budget_error_flag=true; fi
-              echo "::notice::rolling 12h run budget exhausted; suppressing relay until window capacity returns (next_at=${budget_resume_at:-unknown}, error=$budget_error_flag)"
+              echo "::notice::run budget exhausted; suppressing relay until gradual recovery restores capacity (next_at=${budget_resume_at:-unknown}, error=$budget_error_flag)"
             fi
           }
           emit_allow_relay() {
@@ -2094,13 +2095,13 @@ jobs:
           reason="本轮结束（outcome=$outcome）"
           if [ "$budget_limit" = "true" ]; then
             if [ "$budget_error" = "true" ]; then
-              reason="12 小时运行预算状态不可用，暂不接力（稍后自动重试）"
+              reason="运行预算状态不可用，暂不接力（稍后自动重试）"
             else
               resume_hint=""
               if [ -n "$budget_resume_at" ] && [ "$budget_resume_at" -gt 0 ] 2>/dev/null; then
                 resume_hint=$(TZ="${TG_TZ:-Asia/Shanghai}" date -d "@$budget_resume_at" '+%Y-%m-%d %H:%M %Z' 2>/dev/null || true)
               fi
-              reason="已达 12 小时运行预算上限（1 小时），窗口释放后自动恢复${resume_hint:+（预计 $resume_hint）}"
+              reason="已达运行预算上限（1 小时），渐进恢复后自动续跑${resume_hint:+（预计 $resume_hint）}"
             fi
           elif [ "$recovery_dispatched" = "true" ]; then
             # R2755: the clean recovery run is the successor; do NOT claim the

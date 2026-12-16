@@ -1,25 +1,28 @@
 #!/usr/bin/env bash
-# R3911: hard rolling run-time budget for the CI loop.
+# R3916: gradual-recovery run-time budget for the CI loop.
 #
-# Operator requirement: at most 60 minutes of active round time in any rolling
-# 12-hour window. The existing BUDGET_SECONDS / 6h job cap only bounded ONE run;
-# a relay chain could still run for days. This helper stores the completed and
-# in-flight intervals in one repository variable and computes the exact overlap
-# of every interval with the trailing window.
+# Operator requirement: no hardcoded 12h window. Budget recovers gradually at
+# 1/R of elapsed wall time (default R=12): every 12 seconds of wall clock
+# restores 1 second of allowance. Elapsed time counts both while a round is
+# running and while idle.
 #
 # State format: `token:start_epoch:end_epoch;...` in CI_RUN_BUDGET_LEDGER.
-# A newly reserved round is stored with end=start+allowance (the full worst
-# case), then finalized to its actual end. If the runner dies or is cancelled
-# before finalize, the conservative reservation stays in the ledger and still
-# counts against the cap.
+# Each interval charges its full duration at its start (conservative); the
+# global debt then decays by 1/R second per elapsed second (scaled debtR =
+# debt*R decays 1 unit per second). A reserved round stores end=start+B where
+# B is the max gross active duration its allowance can fund with in-run
+# recovery (`floor(allowance*R/(R-1))`); finalize replaces it with the actual
+# end. If the runner dies/cancels before finalize, the full reservation stays
+# in the ledger and still recovers only gradually.
 #
-# A round is only admitted when the remaining allowance is greater than the
-# tail margin plus CI_RUN_BUDGET_MIN_START_SECONDS (default 600s). This keeps a
-# nearly exhausted window from launching a job that would spend its setup time
-# and immediately hit the deadline (which could overrun the ledger). Reserve
-# additionally rejects a round when the absolute deadline has already passed
-# at reserve time (--current, default --now): a very slow checkout/self-test
-# phase fails closed as a clean budget hold instead of running with zero time.
+# A round is admitted only when remaining allowance (floored seconds) is
+# greater than tail margin + CI_RUN_BUDGET_MIN_START_SECONDS (default 600).
+# Reserve also rejects a round when the computed absolute deadline has already
+# passed at reserve time (--current, default --now), failing closed as a clean
+# budget hold.
+#
+# Recovery divisor is configurable via CI_RUN_BUDGET_RECOVERY_DIVISOR
+# (default 12; values < 2 or non-numeric fall back to 12). There is no window.
 #
 # Usage:
 #   run-budget.sh check    [--repo owner/repo] [--now epoch]
@@ -35,7 +38,7 @@ CMD="${1:-}"
 
 VAR="${CI_RUN_BUDGET_LEDGER_VAR:-CI_RUN_BUDGET_LEDGER}"
 LIMIT="${CI_RUN_BUDGET_LIMIT_SECONDS:-3600}"
-WINDOW="${CI_RUN_BUDGET_WINDOW_SECONDS:-43200}"
+RECOVERY_DIVISOR="${CI_RUN_BUDGET_RECOVERY_DIVISOR:-12}"
 MARGIN="${CI_RUN_BUDGET_TAIL_MARGIN_SECONDS:-120}"
 MIN_START="${CI_RUN_BUDGET_MIN_START_SECONDS:-600}"
 REPO="${GITHUB_REPOSITORY:-}"
@@ -70,8 +73,8 @@ esac
 
 case "$LIMIT" in ''|*[!0-9]*) LIMIT=3600 ;; esac
 [ "$LIMIT" -gt 0 ] 2>/dev/null || LIMIT=3600
-case "$WINDOW" in ''|*[!0-9]*) WINDOW=43200 ;; esac
-[ "$WINDOW" -gt 0 ] 2>/dev/null || WINDOW=43200
+case "$RECOVERY_DIVISOR" in ''|*[!0-9]*) RECOVERY_DIVISOR=12 ;; esac
+if [ "$RECOVERY_DIVISOR" -lt 2 ] 2>/dev/null; then RECOVERY_DIVISOR=12; fi
 case "$MARGIN" in ''|*[!0-9]*) MARGIN=120 ;; esac
 # A tail margin >= the limit could never launch; clamp to limit-1 (0 when
 # limit=1) so custom test/operator values still have a well-defined decision.
@@ -137,38 +140,91 @@ AWK_OUT="$(
     -v raw="$RAW" \
     -v now="$NOW" \
     -v limit="$LIMIT" \
-    -v window="$WINDOW" \
+    -v div="$RECOVERY_DIVISOR" \
     -v margin="$MARGIN" \
     -v min_start="$MIN_START" \
     -v cur="$CUR" \
     -v tok_arg="$TOKEN" \
     -v st_arg="$START_ARG" \
     -v end_arg="$END_ARG" '
-  function usage_at(t,    i, lo, c, sum) {
-    sum = 0
-    lo = t - window
-    for (i = 1; i <= n; i++) {
-      if (en[i] > lo) {
-        c = en[i] - (st[i] > lo ? st[i] : lo)
-        if (c > 0) sum += c
+  function sort_entries(    i, j, kt, ks, ke) {
+    for (i = 2; i <= n; i++) {
+      kt = tk[i]; ks = st[i]; ke = en[i]
+      j = i - 1
+      while (j >= 1 && st[j] > ks) {
+        tk[j + 1] = tk[j]; st[j + 1] = st[j]; en[j + 1] = en[j]
+        j--
       }
+      tk[j + 1] = kt; st[j + 1] = ks; en[j + 1] = ke
     }
-    return sum
   }
-  function calc_next_at(    maxe, target, lo, hi, mid) {
-    maxe = now
-    for (i = 1; i <= n; i++) if (en[i] > maxe) maxe = en[i]
-    target = limit - margin - min_start - 1
+  # Scaled debt (seconds * div) at time t. Each interval charges its full
+  # duration * div at its start; wall-clock time then decays debt by 1 unit
+  # per second (i.e. 1/div of elapsed time is recovered), floored at 0.
+  function debt_r_at(t,    i, gap, d, last, any) {
+    d = 0; any = 0; last = 0
+    for (i = 1; i <= n; i++) {
+      if (st[i] > t) continue
+      if (!any) {
+        last = st[i]; any = 1
+      } else {
+        gap = st[i] - last
+        if (gap > 0) { d -= gap; if (d < 0) d = 0; last = st[i] }
+      }
+      d += (en[i] - st[i]) * div
+    }
+    if (any && t > last) {
+      gap = t - last
+      if (gap > 0) { d -= gap; if (d <= 0) d = 0 }
+    }
+    return d
+  }
+  function remaining_at(t,    remr) {
+    remr = limit * div - debt_r_at(t)
+    if (remr <= 0) return 0
+    remr = int(remr / div)
+    if (remr > limit) remr = limit
+    return remr
+  }
+  function calc_next_at(    target, dnow, lo, hi, mid) {
+    # Available when floor(remR/div) > margin+min_start, i.e.
+    # debtR <= limit*div - (margin+min_start+1)*div.
+    target = limit * div - (margin + min_start + 1) * div
     if (target < 0) target = 0
+    dnow = debt_r_at(now)
     lo = now + 1
-    hi = maxe + window + 1
+    hi = now + dnow + 1
     if (hi < lo) hi = lo
     while (lo < hi) {
       mid = int((lo + hi) / 2)
-      if (usage_at(mid) <= target) hi = mid
+      if (debt_r_at(mid) <= target) hi = mid
       else lo = mid + 1
     }
     return lo
+  }
+  # Index of the first entry still affecting debt at now; earlier entries
+  # decayed to zero before later charges and can be dropped safely.
+  function live_start(    i, gap, d, last, any, keep) {
+    d = 0; any = 0; last = 0; keep = 1
+    for (i = 1; i <= n; i++) {
+      if (st[i] > now) {
+        if (!any) return i
+        return keep
+      }
+      if (!any) {
+        last = st[i]; any = 1; keep = i
+      } else {
+        gap = st[i] - last
+        if (gap > 0) { d -= gap; if (d < 0) d = 0; last = st[i] }
+        if (d <= 0) keep = i
+      }
+      d += (en[i] - st[i]) * div
+    }
+    if (any && now > last) {
+      d -= (now - last)
+      if (d <= 0) return n + 1
+    }
+    return keep
   }
   BEGIN {
     n = 0
@@ -194,50 +250,41 @@ AWK_OUT="$(
       print "error=invalid_ledger"
       exit 2
     }
-
-    # Drop intervals whose end is already outside the trailing window.
-    m = 0
-    for (i = 1; i <= n; i++) {
-      if (en[i] > now - window) {
-        m++
-        tk[m] = tk[i]
-        st[m] = st[i]
-        en[m] = en[i]
-      }
-    }
-    n = m
+    sort_entries()
 
     allowance = 0
     start_out = 0
     deadline = 0
 
     if (mode == "reserve") {
-      used = usage_at(now)
-      rem = limit - used
-      if (rem < 0) rem = 0
+      rem = remaining_at(now)
+      used = limit - rem
       avail = (rem > margin + min_start) ? 1 : 0
       if (avail) {
         allowance = rem
         start_out = now
-        deadline = now + rem - margin
-        # A job whose pre-reserve setup (checkout/self-tests/clone) already
-        # consumed the runway must not start restore/OpenCode and overrun the
-        # ledger with setup time; fail closed as a normal budget hold. There is
-        # no exact future time to advertise here (the running window slides
-        # directly), so next_at stays 0 and the watchdog 10min tick retries.
+        # Max gross active duration the allowance can fund with in-run
+        # recovery: d * (div-1)/div <= allowance.
+        max_gross = int(allowance * div / (div - 1))
+        if (max_gross < allowance) max_gross = allowance
+        deadline_off = int((allowance - margin) * div / (div - 1))
+        if (deadline_off < 0) deadline_off = 0
+        deadline = now + deadline_off
+        # A job whose pre-reserve setup already consumed the runway must not
+        # start restore/OpenCode; fail closed as a normal budget hold.
         if (cur >= deadline) {
           avail = 0
           runway_short = 1
         }
       }
       if (avail) {
-        # Worst-case reservation: counts as a full allowance until finalized.
         n++
         tk[n] = tok_arg
         st[n] = now
-        en[n] = now + rem
-        used = usage_at(now)
-        rem = 0
+        en[n] = now + max_gross
+        sort_entries()
+        rem = remaining_at(now)
+        used = limit - rem
       }
     } else if (mode == "finalize") {
       if (tok_arg == "" || st_arg == "" || end_arg == "" ||
@@ -251,43 +298,39 @@ AWK_OUT="$(
           found = 1
           ne = end_arg + 0
           if (ne < st[i]) ne = st[i]
-          # Record the actual end even when it overruns the worst-case
-          # reservation: hiding cleanup overrun would let the next round start
-          # before the 12h window really has capacity again.
-          if (ne > st[i] + window) ne = st[i] + window
+          # Corrupt/giant spans must not occupy budget forever; cap at the
+          # full recovery horizon of one limit (limit*div seconds).
+          if (ne > st[i] + limit * div) ne = st[i] + limit * div
           en[i] = ne
           break
         }
       }
       if (!found) {
-        # The reservation could be missing if a state write was lost or the
-        # entry already aged out; record the measured interval conservatively
-        # rather than dropping it.
         ns = st_arg + 0
         ne = end_arg + 0
         if (ne < ns) ne = ns
-        if (ne > ns + window) ne = ns + window
+        if (ne > ns + limit * div) ne = ns + limit * div
         n++
         tk[n] = tok_arg
         st[n] = ns
         en[n] = ne
       }
-      used = usage_at(now)
-      rem = limit - used
-      if (rem < 0) rem = 0
+      sort_entries()
+      rem = remaining_at(now)
+      used = limit - rem
       avail = (rem > margin + min_start) ? 1 : 0
     } else {
-      used = usage_at(now)
-      rem = limit - used
-      if (rem < 0) rem = 0
+      rem = remaining_at(now)
+      used = limit - rem
       avail = (rem > margin + min_start) ? 1 : 0
     }
 
     next_at = 0
     if (!avail && !runway_short) next_at = calc_next_at()
 
+    k = live_start()
     out = ""
-    for (i = 1; i <= n; i++) {
+    for (i = k; i <= n; i++) {
       if (out != "") out = out ";"
       out = out tk[i] ":" st[i] ":" en[i]
     }
@@ -298,7 +341,7 @@ AWK_OUT="$(
     print "remaining=" rem
     print "next_at=" next_at
     print "limit=" limit
-    print "window=" window
+    print "recovery_divisor=" div
     print "margin=" margin
     print "min_start=" min_start
     if (mode == "reserve" && avail) {

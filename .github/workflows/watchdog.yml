@@ -22,9 +22,9 @@ permissions:
 
 env:
   GH_TOKEN: ${{ secrets.CROSS_PAT }}
-  # R3911: same rolling 12h run-budget policy as the iterate workflow.
+  # R3916: same gradual-recovery run-budget policy as the iterate workflow.
   CI_RUN_BUDGET_LIMIT_SECONDS: ${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS || '3600' }}
-  CI_RUN_BUDGET_WINDOW_SECONDS: ${{ vars.CI_RUN_BUDGET_WINDOW_SECONDS || '43200' }}
+  CI_RUN_BUDGET_RECOVERY_DIVISOR: ${{ vars.CI_RUN_BUDGET_RECOVERY_DIVISOR || '12' }}
   CI_RUN_BUDGET_TAIL_MARGIN_SECONDS: ${{ vars.CI_RUN_BUDGET_TAIL_MARGIN_SECONDS || '120' }}
   CI_RUN_BUDGET_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_MIN_START_SECONDS || '600' }}
 
@@ -121,9 +121,9 @@ jobs:
             echo "::notice::iterate.yml is '$state'; treating it as an operator stop"
             exit 0
           fi
-          # R3911: a budget hold is NOT CI_LOOP_PAUSED — when the rolling 12h
-          # window frees capacity, the next watchdog tick must auto-resume the
-          # loop. While exhausted, skip dispatch instead of spawning a run that
+          # R3916: a budget hold is NOT CI_LOOP_PAUSED — as gradual recovery
+          # (1/12 of elapsed time) restores capacity, the next watchdog tick
+          # must auto-resume the loop. While exhausted, skip dispatch instead of spawning a run that
           # preflight would immediately discard.
           if [ ! -f .github/scripts/run-budget.sh ]; then
             echo "::warning::run-budget.sh missing; skipping dispatch (fail-closed)"
@@ -138,7 +138,7 @@ jobs:
           bavail=$(printf '%s\n' "$budget_out" | sed -n 's/^available=//p' | tail -1)
           if [ "$bavail" != "true" ]; then
             bnext=$(printf '%s\n' "$budget_out" | sed -n 's/^next_at=//p' | tail -1)
-            echo "::notice::rolling 12h run budget has no capacity yet (next availability epoch=${bnext:-unknown}); watchdog will retry on a later tick"
+            echo "::notice::run budget has no capacity yet (next availability epoch=${bnext:-unknown}); watchdog will retry on a later tick"
             exit 0
           fi
           echo "::notice::no iterate run in flight for >~10min; dispatching a successor"
