@@ -30,16 +30,21 @@ env:
 
 jobs:
   sync:
-    # R3941: CI 真源在 sessions `opencode/ci`。每次 watchdog tick 先把受管
-    # 路径（iterate.yml、scripts、docs、opencode.json）同步到 oci main；校验
-    # 失败或目标不干净时 sync.sh 保留 last-good 并退出非 0。读 sessions 用
-    # CROSS_PAT，推 oci 用本 workflow 的 GITHUB_TOKEN（contents: write）。
+    # R3941/R3942: CI 真源在 sessions `opencode/ci`。每次 watchdog tick 先把
+    # 受管路径（iterate.yml、scripts、docs、opencode.json）同步到 oci main；
+    # 校验失败或目标不干净时 sync.sh 保留 last-good 并退出非 0。读 sessions
+    # 与推 oci 都用 CROSS_PAT：GITHUB_TOKEN 即使 contents: write 也拒绝
+    # create/update workflow（.github/workflows/iterate.yml）除非有 workflows
+    # 权限，而 GITHUB_TOKEN 无法获得该权限（R3942 首次 run 实证）。
+    # 推 main 不会触发 iterate/watchdog（仅 dispatch/schedule）或 branch-tests
+    # （branches-ignore: main），不存在推送循环。
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Check out ci repo
         uses: actions/checkout@v4
         with:
+          token: ${{ secrets.CROSS_PAT }}
           ref: main
           path: ci-repo
           fetch-depth: 0
