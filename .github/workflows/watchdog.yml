@@ -22,11 +22,14 @@ permissions:
 
 env:
   GH_TOKEN: ${{ secrets.CROSS_PAT }}
-  # R3916: same gradual-recovery run-budget policy as the iterate workflow.
+  # R3946: same gradual-recovery run-budget policy as the iterate workflow.
+  # Auto starts (including normal watchdog dispatch) require the full 1h
+  # allowance; /start wake is a user start (30m threshold or reset to zero).
   CI_RUN_BUDGET_LIMIT_SECONDS: ${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS || '3600' }}
-  CI_RUN_BUDGET_RECOVERY_DIVISOR: ${{ vars.CI_RUN_BUDGET_RECOVERY_DIVISOR || '12' }}
+  CI_RUN_BUDGET_RECOVERY_DIVISOR: ${{ vars.CI_RUN_BUDGET_RECOVERY_DIVISOR || '10' }}
   CI_RUN_BUDGET_TAIL_MARGIN_SECONDS: ${{ vars.CI_RUN_BUDGET_TAIL_MARGIN_SECONDS || '120' }}
-  CI_RUN_BUDGET_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_MIN_START_SECONDS || '600' }}
+  CI_RUN_BUDGET_AUTO_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_AUTO_MIN_START_SECONDS || '3600' }}
+  CI_RUN_BUDGET_USER_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_USER_MIN_START_SECONDS || '1800' }}
 
 jobs:
   sync:
@@ -150,15 +153,24 @@ jobs:
             echo "::notice::iterate.yml is '$state'; treating it as an operator stop"
             exit 0
           fi
-          # R3916: a budget hold is NOT CI_LOOP_PAUSED — as gradual recovery
-          # (1/12 of elapsed time) restores capacity, the next watchdog tick
-          # must auto-resume the loop. While exhausted, skip dispatch instead of spawning a run that
-          # preflight would immediately discard.
+          # R3946: a budget hold is NOT CI_LOOP_PAUSED — as gradual recovery
+          # (1s per 10s of elapsed wall time) restores capacity, the next
+          # watchdog tick must auto-resume the loop. Normal auto dispatch needs
+          # the full 1h allowance; a /start wake is a user start (>=30m or the
+          # reserve step resets the ledger and grants the full limit). While
+          # exhausted, skip dispatch instead of spawning a run that preflight
+          # would immediately discard.
           if [ ! -f .github/scripts/run-budget.sh ]; then
             echo "::warning::run-budget.sh missing; skipping dispatch (fail-closed)"
             exit 0
           fi
-          if ! budget_out=$(bash .github/scripts/run-budget.sh check --repo "$repo" 2>&1); then
+          budget_mode="auto"
+          dispatch_src="auto"
+          if [ "$wake" = "true" ]; then
+            budget_mode="user"
+            dispatch_src="user"
+          fi
+          if ! budget_out=$(bash .github/scripts/run-budget.sh check --mode "$budget_mode" --repo "$repo" 2>&1); then
             printf '%s\n' "$budget_out" | grep -v '^ledger=' || true
             echo "::warning::run-budget check failed; skipping dispatch (fail-closed)"
             exit 0
@@ -167,13 +179,13 @@ jobs:
           bavail=$(printf '%s\n' "$budget_out" | sed -n 's/^available=//p' | tail -1)
           if [ "$bavail" != "true" ]; then
             bnext=$(printf '%s\n' "$budget_out" | sed -n 's/^next_at=//p' | tail -1)
-            echo "::notice::run budget has no capacity yet (next availability epoch=${bnext:-unknown}); watchdog will retry on a later tick"
+            echo "::notice::run budget has no capacity yet for mode=$budget_mode (next availability epoch=${bnext:-unknown}); watchdog will retry on a later tick"
             exit 0
           fi
-          echo "::notice::no iterate run in flight for >~10min; dispatching a successor"
+          echo "::notice::no iterate run in flight for >~10min; dispatching a successor (start_source=$dispatch_src)"
           for attempt in 1 2 3; do
             # R2579: pin to main; never follow a hijacked repository default branch.
-            if gh workflow run iterate.yml -f resume=true --ref main --repo "$repo"; then
+            if gh workflow run iterate.yml -f resume=true -f "start_source=$dispatch_src" --ref main --repo "$repo"; then
               echo "watchdog dispatched iterate on attempt $attempt"
               exit 0
             fi
