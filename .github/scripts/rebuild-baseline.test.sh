@@ -108,7 +108,7 @@ ck "missing origin is refused" "$([ "$RC" -eq 1 ] && echo 0 || echo 1)"
 ck "missing origin names the wrong-repo guard" "$(grep -q 'expected sessions repo' <<<"$OUT" && echo 0 || echo 1)"
 ck "missing origin wipes nothing" "$([ -f "$d/SENTINEL" ] && [ -f "$d/sessions/a.json" ] && echo 0 || echo 1)"
 
-# R3947: the clone step passes $SESSIONS_REPO; without it the origin cannot be
+# R3950: the clone step passes $SESSIONS_REPO; without it the origin cannot be
 # verified, so the destructive reset must fail closed instead of guessing.
 d="$tmp/no-expected"; mk_repo "$d" "$bare"
 OUT=$(env -u SESSIONS_REPO SESSIONS_DIR="$d" HOME="$HOME" GIT_CONFIG_NOSYSTEM=1 \
@@ -161,7 +161,7 @@ ck "local repo ends on main with a clean tree" \
    "$([ "$(git -C "$d" symbolic-ref --short HEAD 2>/dev/null)" = "main" ] && [ -z "$(git -C "$d" status --porcelain 2>/dev/null)" ] && echo 0 || echo 1)"
 
 # ------------------------------------------------------------- owner migration
-# R3947: this is the regression the old literal allowlist kept failing -- a new
+# R3950: this is the regression the old literal allowlist kept failing -- a new
 # owner/repo must reset/push with only the workflow variable changed.
 new_bare="$tmp/new-owner/ocs.git"
 mkdir -p "$(dirname "$new_bare")"
@@ -185,7 +185,7 @@ ck "push failure is not reported as success" "$(grep -q 'baseline pushed (single
 # ------------------------------------------------------------- workflow wiring
 ck "workflow runs rebuild-baseline.test.sh" "$(grep -qF 'rebuild-baseline.test.sh' "$YML" && echo 0 || echo 1)"
 
-# R3947: the guard must not grow a new owner allowlist. The parser itself is
+# R3950: the guard must not grow a new owner allowlist. The parser itself is
 # exercised above through real invocations; these checks pin the wiring and the
 # remote forms that `gh repo clone` / token helpers produce.
 ck "guard compares the parsed slug with SESSIONS_REPO" \

@@ -79,7 +79,7 @@ class Config:
         workspace = Path(overrides.get("workspace") or _workspace())
         scripts = Path(overrides.get("scripts_dir") or workspace / ".github" / "scripts")
         state = Path(env.get("SNAPSHOT_STATE_DIR") or "/tmp/opencode/snapshot")
-        # R3947: no pinned slug. The workflow normally passes SESSIONS_REPO;
+        # R3950: no pinned slug. The workflow normally passes SESSIONS_REPO;
         # when the variable is missing (a migration prerequisite), the cloned
         # sessions checkout's GitHub origin is the next authority. Resolve once
         # here because callers may mutate the process environment later.

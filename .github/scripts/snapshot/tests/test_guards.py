@@ -325,7 +325,7 @@ class ConfigCompatibilityTest(unittest.TestCase):
 
 
 class RepoSlugResolutionTest(unittest.TestCase):
-    """R3947: a migration must not require editing a pinned owner/repo."""
+    """R3950: a migration must not require editing a pinned owner/repo."""
 
     def setUp(self) -> None:
         if not shutil.which("git"):

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# repo-slug.sh — R3947: resolve owner/repo from a git remote instead of pinning
+# repo-slug.sh — R3950: resolve owner/repo from a git remote instead of pinning
 # a repository slug in every ops script.
 #
 # The sessions/CI pair has already moved owners twice. A literal `owner/repo`
 # then silently clones, uploads or probes the old repository; R3845 fixed the
-# literals by hand, and R3947 removes the need to do that again.
+# literals by hand, and R3950 removes the need to do that again.
 #
 # These helpers are pure and offline: they only parse a URL/path or read
 # `git remote get-url origin`.

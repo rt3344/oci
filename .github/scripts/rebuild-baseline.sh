@@ -20,7 +20,7 @@ case "$SESSIONS_DIR" in /*) ;; *) die "SESSIONS_DIR is not absolute: $SESSIONS_D
 cd "$SESSIONS_DIR" || die "cannot cd to $SESSIONS_DIR"
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "$SESSIONS_DIR is not a git work tree"
 origin_url=$(git remote get-url origin 2>/dev/null || true)
-# R3947: compare the parsed owner/repo with the repository the clone step used.
+# R3950: compare the parsed owner/repo with the repository the clone step used.
 # The previous literal allowlist had to be edited on every account migration;
 # a stale list either refused the real repo or accepted a lookalike path.
 [ -n "${SESSIONS_REPO:-}" ] || die "SESSIONS_REPO is empty; cannot verify origin '$origin_url'; refusing destructive reset"

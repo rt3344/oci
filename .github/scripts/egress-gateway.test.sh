@@ -111,7 +111,7 @@ def main():
     # R3796: the repo config is the only source of alias providers. A stalled
     # upstream must abort in ~2 minutes instead of the 300s defaults (the
     # 2026-12-13 04:50 silence ran 400s before the host even retried).
-    # R3947: permission paths must follow $HOME, not a fixed runner user.
+    # R3950: permission paths must follow $HOME, not a fixed runner user.
     repo_cfg = json.loads(
         (Path(MERGE).resolve().parents[2] / "opencode.json").read_text(encoding="utf-8")
     )
