@@ -52,6 +52,14 @@ on:
         type: string
         required: false
         default: ""
+      start_source:
+        description: "Run-budget start source: user (manual dispatch / Telegram /start) or auto (schedule / relay / recovery / watchdog)"
+        type: choice
+        options:
+          - user
+          - auto
+        required: false
+        default: user
   schedule:
     - cron: "0 */6 * * *"
 
@@ -72,12 +80,19 @@ env:
   SESSIONS_REPO: ${{ vars.SESSIONS_REPO }}
   SESSIONS_DIR: /home/runner/work/sessions
   TARGETS_DIR: /home/runner/work/targets
-  # R3916: gradual run-time budget: 3600s cap, recovers 1/12 of elapsed wall
-  # time (idle or running); no hardcoded 12h window.
+  # R3946: gradual run-time budget recovers 1s per 10s of elapsed wall time
+  # (running or idle). Auto starts require >=1h remaining (3600s); user starts
+  # require >=30m (1800s) or reset the ledger to zero and get the full limit.
+  # Only actual OpenCode runtime is charged at finalize.
   CI_RUN_BUDGET_LIMIT_SECONDS: ${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS || '3600' }}
-  CI_RUN_BUDGET_RECOVERY_DIVISOR: ${{ vars.CI_RUN_BUDGET_RECOVERY_DIVISOR || '12' }}
+  CI_RUN_BUDGET_RECOVERY_DIVISOR: ${{ vars.CI_RUN_BUDGET_RECOVERY_DIVISOR || '10' }}
   CI_RUN_BUDGET_TAIL_MARGIN_SECONDS: ${{ vars.CI_RUN_BUDGET_TAIL_MARGIN_SECONDS || '120' }}
-  CI_RUN_BUDGET_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_MIN_START_SECONDS || '600' }}
+  CI_RUN_BUDGET_AUTO_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_AUTO_MIN_START_SECONDS || '3600' }}
+  CI_RUN_BUDGET_USER_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_USER_MIN_START_SECONDS || '1800' }}
+  # R3946: schedule and internal dispatches (relay/recovery/watchdog) pass
+  # start_source=auto; manual UI dispatches and watchdog /start wake default
+  # to user. Missing/unknown values fail closed to auto.
+  CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.start_source != 'auto' && 'user' || 'auto' }}
   # R3186: restore prefers the release package when it is at least as fresh as
   # the env-sync branch (R2904).  Carrying the release env for up to 12h made
   # that comparison always choose the branch, paying a ~226s clone every round.
@@ -147,14 +162,15 @@ jobs:
         run: |
           set -uo pipefail
           verdict="run=true"
-          # R3916: gate the round on the gradual-recovery run budget BEFORE the
+          # R3946: gate the round on the gradual-recovery run budget BEFORE the
           # stale-code guard can dispatch a replacement. Exhausted budget is a
           # normal wait (watchdog checks again every 10 min) and must not pause
-          # the loop. Smoke is a one-off operator probe and bypasses the limit.
+          # the loop. Auto starts require full 1h capacity; user starts pass
+          # mode=user and reset/shorten at reserve. Smoke bypasses the limit.
           budget_blocked=false
           if [ "${SMOKE:-false}" != "true" ]; then
             if [ -f .github/scripts/run-budget.sh ]; then
-              if budget_out=$(bash .github/scripts/run-budget.sh check 2>&1); then
+              if budget_out=$(bash .github/scripts/run-budget.sh check --mode "${CI_RUN_BUDGET_START_MODE:-auto}" 2>&1); then
                 printf '%s\n' "$budget_out" | grep -v '^ledger=' || true
                 bavail=$(printf '%s\n' "$budget_out" | sed -n 's/^available=//p' | tail -1)
                 if [ "$bavail" = "false" ]; then
@@ -538,9 +554,10 @@ jobs:
         run: timeout 300 bash .github/scripts/idle-session-check.test.sh
 
       - name: Self-test gradual-recovery run budget
-        # R3916: 3600s cap, recovery 1/12 of elapsed time (idle or running).
-        # Offline fake gh + ledger: reserve/finalize, crash-conservative pending
-        # interval, exact sliding expiry, malformed/API fail-closed, and the
+        # R3946: 10s->1s recovery, auto starts require the full 1h, user
+        # starts require 30m or reset to zero, and only actual OpenCode
+        # runtime is charged. Offline fake gh + ledger: reserve/finalize,
+        # crash-conservative pending interval, malformed/API fail-closed, and
         # workflow/watchdog wiring that holds relay without pausing the loop.
         run: timeout 300 bash .github/scripts/run-budget.test.sh
 
@@ -666,11 +683,14 @@ jobs:
 
       - name: Reserve run budget (gradual recovery)
         id: run_budget
-        # R3916: reserve before the expensive restore/select/engine phase. The
-        # reservation counts worst-case (max gross duration fundable by the
-        # remaining allowance) until failure_guard finalizes the actual interval;
-        # a killed runner therefore cannot bypass the cap. Unavailable here skips the round cleanly and
-        # lets failure_guard emit the budget stop card without pausing the loop.
+        # R3946: reserve a worst-case interval before the expensive restore/
+        # select/engine phase so a killed runner cannot bypass the cap. Finalize
+        # replaces it with the ACTUAL OpenCode runtime intervals (zero when
+        # OpenCode never ran). Setup/teardown wall time is not charged.
+        # Mode auto requires >=1h remaining; mode user requires >=30m or resets
+        # the ledger to zero and grants the full limit. Unavailable here skips
+        # the round cleanly and lets failure_guard emit the budget stop card
+        # without pausing the loop.
         if: always() && github.event.inputs.smoke != 'true' && steps.lock.outputs.acquired == 'true'
         env:
           GH_TOKEN: ${{ secrets.CROSS_PAT }}
@@ -678,51 +698,41 @@ jobs:
           set +e
           repo="${{ github.repository }}"
           now=$(date +%s)
-          # R3911: account the whole round from job setup (checkout/self-tests),
-          # not just from the reservation step. PRE_OPENCODE_T0 is written by
-          # the first step of this job; reject missing/future/stale values.
-          job_start="${PRE_OPENCODE_T0:-}"
-          case "$job_start" in
-            ''|*[!0-9]*) job_start="$now" ;;
-            *)
-              if [ "$job_start" -gt "$now" ] || [ $((now - job_start)) -ge 21600 ]; then
-                job_start="$now"
-              fi
-              ;;
-          esac
+          mode="${CI_RUN_BUDGET_START_MODE:-auto}"
           token="${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-1}-${now}"
-          # A round whose pre-reserve setup already consumed the computed
-          # deadline is rejected by --current (clean hold, no ledger write).
-          out=$(bash "$GITHUB_WORKSPACE/.github/scripts/run-budget.sh" reserve --repo "$repo" --token "$token" --now "$job_start" --current "$now" 2>&1)
+          out=$(bash "$GITHUB_WORKSPACE/.github/scripts/run-budget.sh" reserve \
+            --repo "$repo" --token "$token" --now "$now" --mode "$mode" 2>&1)
           rc=$?
           printf '%s\n' "$out" | grep -v '^ledger=' || true
           field() { printf '%s\n' "$out" | sed -n "s/^$1=//p" | tail -1; }
-          avail=""; btoken=""; bstart=""; ballow=""; bdeadline=""; bnext=""; berror="false"
+          avail=""; btoken=""; bstart=""; ballow=""; boffset=""; bnext=""; breset="false"; berror="false"
           if [ "$rc" = "0" ]; then
             avail=$(field available)
             btoken=$(field token)
             bstart=$(field start)
             ballow=$(field allowance)
-            bdeadline=$(field deadline)
+            boffset=$(field deadline_offset)
             bnext=$(field next_at)
+            breset=$(field reset)
           else
             avail="false"
             berror="true"
           fi
           if [ "$avail" != "true" ]; then
             avail="false"
-            echo "::notice::run budget not available for this round${bnext:+ (next_at=$bnext)}"
+            echo "::notice::run budget not available for this round (mode=$mode)${bnext:+ (next_at=$bnext)}"
           fi
           {
             echo "available=$avail"
             echo "token=$btoken"
             echo "start=$bstart"
             echo "allowance=$ballow"
-            echo "deadline=$bdeadline"
+            echo "deadline_offset=$boffset"
             echo "next_at=$bnext"
+            echo "reset=$breset"
             echo "error=$berror"
           } >> "$GITHUB_OUTPUT"
-          echo "reserved budget: available=$avail allowance=${ballow:-0}s start=${bstart:-?} deadline=${bdeadline:-?} next_at=${bnext:-?} error=$berror"
+          echo "reserved budget: mode=$mode available=$avail allowance=${ballow:-0}s start=${bstart:-?} deadline_offset=${boffset:-?} next_at=${bnext:-?} reset=$breset error=$berror"
 
       - name: Mark previous round card as relayed
         # R2861（运营者：「ci结束时发ci结束提示，重启后改为
@@ -744,7 +754,10 @@ jobs:
         # cancellation set CI_LOOP_PAUSED=true; without clearing it here Relay
         # stays blocked and every schedule tick is skipped. smoke must NOT
         # touch production variables.
-        if: github.event_name == 'workflow_dispatch' && github.event.inputs.smoke != 'true' && github.event.inputs.relay != 'true' && steps.lock.outputs.acquired == 'true' && steps.run_budget.outputs.available != 'false'
+        # R3946: only operator/user starts (manual dispatch or watchdog /start
+        # wake) clear the pause; automatic dispatches (start_source=auto) and
+        # relay runs must never clear an operator stop.
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.smoke != 'true' && github.event.inputs.relay != 'true' && github.event.inputs.start_source != 'auto' && steps.lock.outputs.acquired == 'true' && steps.run_budget.outputs.available != 'false'
         env:
           GH_TOKEN: ${{ secrets.CROSS_PAT }}
         run: |
@@ -884,8 +897,8 @@ jobs:
         env:
           SESSIONS_DIR: /home/runner/work/sessions
           TARGETS_DIR: /home/runner/work/targets
-          # R3916: absolute deadline from the gradual-recovery reservation.
-          CI_RUN_BUDGET_DEADLINE: ${{ steps.run_budget.outputs.deadline }}
+          # R3946: deadline offset from the actual OpenCode launch (not setup).
+          CI_RUN_BUDGET_DEADLINE_OFFSET: ${{ steps.run_budget.outputs.deadline_offset }}
           TG_BRIDGE_FORCE_SERVE: "1"
           # R2895: the in-run hot-switch completion card uses the same
           # tg-notify.sh routing (per-Bot switches) as the round-end card.
@@ -1001,7 +1014,6 @@ jobs:
           R2651_BUDGET_TIMEOUT: ${{ steps.run_opencode.outputs.budget_timeout }}
           R2651_BUDGET_AVAILABLE: ${{ steps.run_budget.outputs.available }}
           R2651_BUDGET_TOKEN: ${{ steps.run_budget.outputs.token }}
-          R2651_BUDGET_START: ${{ steps.run_budget.outputs.start }}
           R2651_BUDGET_NEXT_AT: ${{ steps.run_budget.outputs.next_at }}
           R2651_BUDGET_ERROR: ${{ steps.run_budget.outputs.error }}
           R2651_RECOVERY: ${{ github.event.inputs.recovery }}
@@ -1013,13 +1025,15 @@ jobs:
           # OPENCODE_START_T0 to report the non-opencode wall time at run end.
           post_t0=$(date +%s)
           echo "POST_OPENCODE_T0=$post_t0" >> "$GITHUB_ENV"
-          # R3911: finalize the reservation with the actual active interval
-          # (reserve start -> post-open phase) before ANY branch below can exit
-          # early. This both refunds unused allowance and decides whether the
-          # gradual-recovery budget permits a relay. Missing state fails closed.
+          # R3946: finalize the reservation with the ACTUAL OpenCode runtime
+          # intervals before ANY branch below can exit early. run-opencode.sh
+          # records one start:end line per local attempt; the active-start
+          # marker catches a step killed mid-attempt. Setup/teardown, skipped
+          # steps and rounds where OpenCode never launched charge zero (explicit
+          # empty intervals). Missing state fails closed. Unavailable budget
+          # holds the relay as a normal budget gate without touching streaks.
           budget_in="${R2651_BUDGET_AVAILABLE:-}"
           budget_token="${R2651_BUDGET_TOKEN:-}"
-          budget_start="${R2651_BUDGET_START:-}"
           budget_exhausted=false
           budget_next_at="${R2651_BUDGET_NEXT_AT:-}"
           budget_error=false
@@ -1027,20 +1041,51 @@ jobs:
             budget_exhausted=true
             if [ "${R2651_BUDGET_ERROR:-}" = "true" ]; then budget_error=true; fi
             echo "::notice::run budget unavailable before start (error=$budget_error next_at=${budget_next_at:-unknown}); holding this round"
-          elif [ "$budget_in" = "true" ] && [ -n "$budget_token" ] && [ -n "$budget_start" ]; then
-            # Count a conservative 60s tail credit on top of post_t0 for the
-            # cleanup/notify/relay/snapshot tail that follows this step, so
-            # many short rounds cannot hide their tail outside the ledger.
-            budget_end=$((post_t0 + 60))
+          elif [ "$budget_in" = "true" ] && [ -n "$budget_token" ]; then
+            budget_intervals=""
+            budget_last_start=""
+            add_budget_interval() {
+              local _s="${1:-}" _e="${2:-}"
+              case "$_s" in ''|*[!0-9]*) return 1 ;; esac
+              case "$_e" in ''|*[!0-9]*) return 1 ;; esac
+              [ "$_e" -ge "$_s" ] || return 1
+              if [ -n "$budget_intervals" ]; then
+                budget_intervals="${budget_intervals};${_s}:${_e}"
+              else
+                budget_intervals="${_s}:${_e}"
+              fi
+              budget_last_start="$_s"
+              return 0
+            }
+            active_file="$RUNNER_TEMP/opencode-active-intervals"
+            active_start_file="$RUNNER_TEMP/opencode-active-start"
+            if [ -f "$active_file" ]; then
+              while IFS= read -r _line || [ -n "$_line" ]; do
+                case "$_line" in *:*:*) continue ;; *:*) ;; *) continue ;; esac
+                _s="${_line%%:*}"; _e="${_line#*:}"
+                add_budget_interval "$_s" "$_e" || true
+              done < "$active_file"
+            fi
+            if [ -f "$active_start_file" ]; then
+              _s=$(tr -cd '0-9' < "$active_start_file" 2>/dev/null | head -c 12)
+              if [ -n "$_s" ] && [ "$_s" != "$budget_last_start" ]; then
+                _e="$post_t0"
+                [ "$_e" -ge "$_s" ] || _e="$_s"
+                add_budget_interval "$_s" "$_e" || true
+              fi
+            fi
             bout=$(bash "$GITHUB_WORKSPACE/.github/scripts/run-budget.sh" finalize \
-              --repo "${R2651_REPO:-}" --token "$budget_token" --start "$budget_start" --end "$budget_end" 2>&1)
+              --repo "${R2651_REPO:-}" --mode auto --token "$budget_token" \
+              --intervals "$budget_intervals" --now "$post_t0" 2>&1)
             brc=$?
             printf '%s\n' "$bout" | grep -v '^ledger=' || true
             if [ "$brc" = "0" ]; then
               brem=$(printf '%s\n' "$bout" | sed -n 's/^remaining=//p' | tail -1)
+              bused=$(printf '%s\n' "$bout" | sed -n 's/^used=//p' | tail -1)
+              bactive=$(printf '%s\n' "$bout" | sed -n 's/^active_seconds=//p' | tail -1)
               bavail=$(printf '%s\n' "$bout" | sed -n 's/^available=//p' | tail -1)
               bnext=$(printf '%s\n' "$bout" | sed -n 's/^next_at=//p' | tail -1)
-              echo "run budget after round: remaining=${brem:-?}s available=${bavail:-?} next_at=${bnext:-0}"
+              echo "run budget after round: active=${bactive:-0}s used=${bused:-?}s remaining=${brem:-?}s available=${bavail:-?} next_at=${bnext:-0}"
               if [ "$bavail" != "true" ]; then
                 budget_exhausted=true
                 budget_next_at="$bnext"
@@ -1137,6 +1182,8 @@ jobs:
           # R3911: budget_limit is only emitted when the budget gate actually
           # suppressed a relay that the round policy otherwise allowed. A real
           # pause (idle timeout / 3-failure / operator cancel) keeps ownership.
+          # R3946: finalize is called with mode=auto so post-round availability
+          # checks the automatic-start threshold (full 1h), not the user one.
           budget_limit=false
           budget_resume_at=""
           budget_error_flag=false
@@ -1432,6 +1479,7 @@ jobs:
             why=$(printf '%s' "$why" | tr '\n\r' '  ' | cut -c1-200)
             out=$(gh workflow run iterate.yml --ref main --repo "$repo" \
               -f recovery=true \
+              -f start_source=auto \
               -f "recovery_reason=$why" \
               -f "recovery_run=${GITHUB_RUN_ID:-}" 2>&1)
             rc=$?
@@ -2009,7 +2057,7 @@ jobs:
             # R2579: never inherit the repository default branch. It was once
             # repointed at an old commit branch, silently pinning every relayed
             # run to stale workflow code (bypassing the relay-first egress fix).
-            out=$(gh workflow run iterate.yml -f resume=true -f relay=true --ref main --repo "$repo" 2>&1)
+            out=$(gh workflow run iterate.yml -f resume=true -f relay=true -f start_source=auto --ref main --repo "$repo" 2>&1)
             rc=$?
             if [ "$rc" = "0" ]; then
               echo "relayed next run on attempt $attempt"
@@ -2107,7 +2155,7 @@ jobs:
               if [ -n "$budget_resume_at" ] && [ "$budget_resume_at" -gt 0 ] 2>/dev/null; then
                 resume_hint=$(TZ="${TG_TZ:-Asia/Shanghai}" date -d "@$budget_resume_at" '+%Y-%m-%d %H:%M %Z' 2>/dev/null || true)
               fi
-              reason="已达运行预算上限（1 小时），渐进恢复后自动续跑${resume_hint:+（预计 $resume_hint）}"
+              reason="自动续跑需剩余运行预算恢复满 1 小时（每 10 秒恢复 1 秒）${resume_hint:+（预计 $resume_hint）}"
             fi
           elif [ "$recovery_dispatched" = "true" ]; then
             # R2755: the clean recovery run is the successor; do NOT claim the
@@ -2173,7 +2221,7 @@ jobs:
             if [ "$budget_error" = "true" ]; then
               title="⚠ CI 运行预算暂不可用"
             else
-              title="⏳ CI 运行预算已用尽"
+              title="⏳ 等待运行预算恢复"
             fi
           fi
           text=$(printf '%s\n原因：%s\nrun %s' "$title" "$reason" "${GITHUB_RUN_ID:-?}")

@@ -63,8 +63,8 @@ ck "superseded run with a queued successor does not dispatch" \
   "$([ "$(run_guard "$OLD" yes)" = "run=false" ] && ! grep -q 'workflow run' "$tmp/gh.log" && echo 0 || echo 1)"
 ck "stale run dispatches exactly one replacement" \
   "$([ "$(run_guard "$OLD" no)" = "run=false" ] && [ "$(grep -c 'workflow run' "$tmp/gh.log")" = "1" ] && echo 0 || echo 1)"
-ck "replacement dispatch targets main" \
-  "$(grep -q 'workflow run iterate.yml --ref main' "$tmp/gh.log" && echo 0 || echo 1)"
+ck "replacement dispatch marks start_source=auto and targets main" \
+  "$(grep -q 'workflow run iterate.yml -f start_source=auto --ref main' "$tmp/gh.log" && echo 0 || echo 1)"
 ck "failed dispatch falls back to running the round" \
   "$([ "$(run_guard "$OLD" no 0)" = "run=true" ] && echo 0 || echo 1)"
 

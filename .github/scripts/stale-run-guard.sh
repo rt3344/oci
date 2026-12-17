@@ -78,7 +78,8 @@ main() {
       echo "::notice::stale-run-guard: run ${run_sha:0:8} is superseded by ${tip:0:8}; a successor is already queued, not starting a round"
       emit false ;;
     supersede)
-      if gh workflow run iterate.yml --ref main >/dev/null 2>&1; then
+      # R3946: a replacement dispatch is automatic, never a user start.
+      if gh workflow run iterate.yml -f start_source=auto --ref main >/dev/null 2>&1; then
         dispatch_ok=1
       fi
       if [ "$dispatch_ok" = "1" ]; then

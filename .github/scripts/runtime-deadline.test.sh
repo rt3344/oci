@@ -84,12 +84,15 @@ grep -qF 'echo "budget_timeout=true" >> "$GITHUB_OUTPUT"' "$SCRIPT"
 ck "绝对预算到期仍按正常轮次收尾（budget_timeout）" $?
 grep -qF 'exec bash "${BASH_SOURCE[0]}" "$@"' "$SCRIPT"
 ck "热切换仍是同 run 内进程重启" $?
-grep -qF 'RUN_BUDGET_DEADLINE="${CI_RUN_BUDGET_DEADLINE:-}"' "$SCRIPT"
-ck "R3911: run-opencode 读取滚动 12h 预算绝对截止时间" $?
-grep -qF 'CI_RUN_BUDGET_DEADLINE: ${{ steps.run_budget.outputs.deadline }}' "$WF"
-ck "R3911: workflow 把预算截止时间传给 Run OpenCode" $?
-grep -qF 'run budget deadline: epoch=' "$SCRIPT"
-ck "R3911: 启动日志显式记录滚动预算截止时间" $?
+grep -qF 'CI_RUN_BUDGET_DEADLINE_OFFSET: ${{ steps.run_budget.outputs.deadline_offset }}' "$WF"
+ck "R3946: workflow 把相对 OpenCode 启动的预算截止偏移传给 Run OpenCode" $?
+if grep -qF 'RUN_BUDGET_DEADLINE="${CI_RUN_BUDGET_DEADLINE:-}"' "$SCRIPT"; then
+  ck "R3946: 不再读取基于 job setup 的绝对预算截止时间" 1
+else
+  ck "R3946: 不再读取基于 job setup 的绝对预算截止时间" 0
+fi
+grep -qF 'run budget deadline anchored at opencode start: epoch=$RUN_OPENCODE_DEADLINE offset=${CI_RUN_BUDGET_DEADLINE_OFFSET}s' "$SCRIPT"
+ck "R3946: 启动日志显式记录从实际 OpenCode 启动锚定的预算截止时间" $?
 
 # 行为级：从现役脚本抽取同一份实现，验证截止时间计算与 HOT_SWITCH_GATE_MARGIN。
 extract_deadline() { sed -n '/^CI_JOB_HARD_CAP_SECONDS=21600/,/^say "run deadline/p' "$SCRIPT" | sed '$d'; }
@@ -119,12 +122,11 @@ ck "无显式预算 → now+21000s，早于 6h 硬上限 600s" $?
 # date 函数只替换 +%s 调用，eval 的抽取块本身仍是唯一实现。
 deadline_at() {
   (
-    local fake_now="$1" fake_t0="$2" fake_budget="$3" fake_budget_deadline="${4:-}"
+    local fake_now="$1" fake_t0="$2" fake_budget="$3"
     date() { printf '%s\n' "$fake_now"; }
-    unset RUN_OPENCODE_DEADLINE RUN_OPENCODE_EXIT_MARGIN RUN_OPENCODE_HOT_ATTEMPT GITHUB_ENV PRE_OPENCODE_T0 CI_RUN_BUDGET_DEADLINE
+    unset RUN_OPENCODE_DEADLINE RUN_OPENCODE_EXIT_MARGIN RUN_OPENCODE_HOT_ATTEMPT GITHUB_ENV PRE_OPENCODE_T0
     BUDGET="$fake_budget"
     [ "$fake_t0" = "-" ] || PRE_OPENCODE_T0="$fake_t0"
-    [ -z "$fake_budget_deadline" ] || CI_RUN_BUDGET_DEADLINE="$fake_budget_deadline"
     eval "$(extract_deadline)"
     printf '%s' "$RUN_OPENCODE_DEADLINE"
   )
@@ -144,37 +146,53 @@ INVALID_T0=$(deadline_at "$FAKE_NOW" "not-a-epoch" 0)
 [ "$FUTURE_T0" -eq "$((FAKE_NOW + 21000))" ] && [ "$INVALID_T0" -eq "$((FAKE_NOW + 21000))" ]
 ck "R2945: 未来/非法 T0 被忽略，回落到脚本起点口径" $?
 
-# R3911：滚动 12h 预算的截止时间只能缩短本轮 deadline，永远不能延长。
-BUDGET_ONLY=$(deadline_at "$FAKE_NOW" - 0 "$((FAKE_NOW + 1200))")
-[ "$BUDGET_ONLY" -eq "$((FAKE_NOW + 1200))" ]
-ck "R3911: 预算截止时间短于 6h/显式预算时生效" $?
-BUDGET_AND_EXPLICIT=$(deadline_at "$FAKE_NOW" - 1800 "$((FAKE_NOW + 1200))")
-[ "$BUDGET_AND_EXPLICIT" -eq "$((FAKE_NOW + 1200))" ]
-ck "R3911: 预算截止时间比显式 1800s 更短时取预算值" $?
-EXPLICIT_WINS=$(deadline_at "$FAKE_NOW" - 1800 "$((FAKE_NOW + 5000))")
-[ "$EXPLICIT_WINS" -eq "$((FAKE_NOW + 1800))" ]
-ck "R3911: 预算截止时间不能把显式 1800s 延长到 5000s" $?
-JOB_ANCHORED=$(deadline_at "$FAKE_NOW" "$((FAKE_NOW - 600))" 0 "$((FAKE_NOW + 1200))")
-[ "$JOB_ANCHORED" -eq "$((FAKE_NOW + 1200))" ]
-ck "R3911: job 起点锚定与滚动预算取更早值" $?
-INVALID_BUDGET=$(deadline_at "$FAKE_NOW" - 0 "not-an-epoch")
-ZERO_BUDGET=$(deadline_at "$FAKE_NOW" - 0 0)
-[ "$INVALID_BUDGET" -eq "$((FAKE_NOW + 21000))" ] && [ "$ZERO_BUDGET" -eq "$((FAKE_NOW + 21000))" ]
-ck "R3911: 非法/零预算截止时间被忽略，不延长也不把 deadline 拉到过去" $?
-PAST_BUDGET=$(deadline_at "$FAKE_NOW" - 0 "$((FAKE_NOW - 60))")
-[ "$PAST_BUDGET" -eq "$((FAKE_NOW - 60))" ]
-ck "R3911: 已过期的预算截止时间原样保留，启动前按 0 剩余收尾" $?
-HOT_BUDGET=$( (
-  fake_now="$FAKE_NOW"
-  date() { printf '%s\n' "$fake_now"; }
-  unset RUN_OPENCODE_EXIT_MARGIN RUN_OPENCODE_HOT_ATTEMPT GITHUB_ENV PRE_OPENCODE_T0 CI_RUN_BUDGET_DEADLINE
-  RUN_OPENCODE_DEADLINE=$((fake_now + 900))
-  BUDGET=0
-  eval "$(extract_deadline)"
-  printf '%s' "$RUN_OPENCODE_DEADLINE"
-) )
-[ "$HOT_BUDGET" -eq "$((FAKE_NOW + 900))" ]
-ck "R3911: 热切换 exec 沿用已缩短的绝对截止时间" $?
+# R3946：run-budget deadline 是相对实际 OpenCode 启动的偏移，只在首次进入
+# 时锚定一次；热切换 exec 沿用已导出的绝对截止时间，不能重新延长。
+extract_anchor() {
+  sed -n '/^  # R2940\/R3946：无论是否显式/,/^  RUN_REMAIN=\$(remaining_seconds)/p' "$SCRIPT" | sed '$d'
+}
+ANCHOR_BLOCK="$(extract_anchor)"
+[ -n "$ANCHOR_BLOCK" ] && printf '%s' "$ANCHOR_BLOCK" | grep -qF '_budget_anchor_now=$(date +%s)'
+ck "R3946: 预算截止偏移在脚本启动块中按实际启动时刻锚定" $?
+anchor_at() {
+  (
+    local fake_now="$1" fake_env="$2" fake_offset="$3" fake_existing="$4" fake_hot="${5:-0}"
+    date() { printf '%s\n' "$fake_now"; }
+    unset RUN_OPENCODE_DEADLINE CI_RUN_BUDGET_DEADLINE_OFFSET GITHUB_ENV RUN_OPENCODE_HOT_ATTEMPT
+    say() { :; }
+    RUN_OPENCODE_HOT_ATTEMPT="$fake_hot"
+    [ -z "$fake_existing" ] || RUN_OPENCODE_DEADLINE="$fake_existing"
+    [ -z "$fake_offset" ] || CI_RUN_BUDGET_DEADLINE_OFFSET="$fake_offset"
+    if [ -n "$fake_env" ]; then GITHUB_ENV="$fake_env"; fi
+    eval "$(extract_anchor)"
+    printf '%s' "${RUN_OPENCODE_DEADLINE:-}"
+  )
+}
+ANCHOR_ENV="$(mktemp "${TMPDIR:-/tmp}/rtdl-env.XXXXXX")"
+ANCHORED=$(anchor_at "$FAKE_NOW" "$ANCHOR_ENV" 3866 "$((FAKE_NOW + 21600))")
+[ "$ANCHORED" -eq "$((FAKE_NOW + 3866))" ]
+ck "R3946: 满额 1h 预算偏移 3866s 从实际 OpenCode 启动锚定并缩短 6h deadline" $?
+[ "$(cat "$ANCHOR_ENV" 2>/dev/null)" = "RUN_OPENCODE_DEADLINE=$((FAKE_NOW + 3866))" ]
+ck "R3946: 锚定后的绝对 deadline 写入 GITHUB_ENV 供收尾/后继步骤读取" $?
+rm -f "$ANCHOR_ENV"
+KEEP_SHORTER=$(anchor_at "$FAKE_NOW" "" 3866 "$((FAKE_NOW + 2000))")
+[ "$KEEP_SHORTER" -eq "$((FAKE_NOW + 2000))" ]
+ck "R3946: 预算偏移不能延长更早的 6h/显式 deadline" $?
+NEVER_EXTEND=$(anchor_at "$FAKE_NOW" "" 40000 "$((FAKE_NOW + 21000))")
+[ "$NEVER_EXTEND" -eq "$((FAKE_NOW + 21000))" ]
+ck "R3946: 超大偏移不能越过 6h 硬上限" $?
+HOT_KEEP=$(anchor_at "$FAKE_NOW" "" 3866 "$((FAKE_NOW + 2000))" 1)
+[ "$HOT_KEEP" -eq "$((FAKE_NOW + 2000))" ]
+ck "R3946: 热切换 exec 不重新锚定（attempt>0 跳过）" $?
+INVALID_OFFSET=$(anchor_at "$FAKE_NOW" "" "bad" "$((FAKE_NOW + 21600))")
+[ "$INVALID_OFFSET" -eq "$((FAKE_NOW + 21600))" ]
+ck "R3946: 非数字预算偏移被忽略，不改变现有 deadline" $?
+EMPTY_OFFSET=$(anchor_at "$FAKE_NOW" "" "" "$((FAKE_NOW + 21600))")
+[ "$EMPTY_OFFSET" -eq "$((FAKE_NOW + 21600))" ]
+ck "R3946: 未传预算偏移（smoke/无预算）保持原 6h deadline" $?
+ZERO_OFFSET=$(anchor_at "$FAKE_NOW" "" 0 "$((FAKE_NOW + 21600))")
+[ "$ZERO_OFFSET" -eq "$FAKE_NOW" ]
+ck "R3946: 零偏移立即到期，启动前按剩余 0 正常收尾" $?
 
 eval "$(extract_remaining)"
 RUN_OPENCODE_DEADLINE=$(( $(date +%s) - 1 ))
@@ -234,8 +252,30 @@ grep -qF '::warning::opencode ended before its deadline' "$SCRIPT"
 ck "R3566: 提前终止在 Actions 摘要里显式告警" $?
 grep -qF 'case "$(exit_rc_class "$RC" "${OPENCODE_ELAPSED:-0}" "${RUN_REMAIN:-0}")" in' "$SCRIPT"
 ck "R3567: 收尾分支按 exit_rc_class + 实际运行时长分流" $?
-grep -qF 'OPENCODE_ELAPSED=$(( $(date +%s) - OPENCODE_STARTED_AT ))' "$SCRIPT"
-ck "R3567: 记录 opencode 实际运行秒数" $?
+grep -qF 'OPENCODE_ENDED_AT=$(date +%s)' "$SCRIPT"
+grep -qF 'OPENCODE_ELAPSED=$(( OPENCODE_ENDED_AT - OPENCODE_STARTED_AT ))' "$SCRIPT"
+ck "R3567/R3946: 记录 opencode 实际运行秒数（结束时刻 - 启动时刻）" $?
+grep -qF 'printf '%s\n' "$OPENCODE_STARTED_AT" > "$OPENCODE_ACTIVE_START_FILE"' "$SCRIPT"
+grep -qF 'printf '%s:%s\n' "$OPENCODE_STARTED_AT" "$(( OPENCODE_STARTED_AT + OPENCODE_ELAPSED ))" >> "$OPENCODE_ACTIVE_FILE"' "$SCRIPT"
+grep -qF 'rm -f "$OPENCODE_ACTIVE_START_FILE"' "$SCRIPT"
+ck "R3946: 实际 OpenCode 启动/结束写成 active-start 与区间文件" $?
+grep -qF 'OPENCODE_ACTIVE_FILE="$RUNNER_TEMP/opencode-active-intervals"' "$SCRIPT"
+grep -qF 'OPENCODE_ACTIVE_START_FILE="$RUNNER_TEMP/opencode-active-start"' "$SCRIPT"
+grep -qF ': > "$OPENCODE_ACTIVE_FILE"' "$SCRIPT"
+ck "R3946: 首 attempt 清空区间/启动标记，热切换 attempt 追加" $?
+python3 - "$SCRIPT" <<'PY2'
+import sys
+s = open(sys.argv[1], encoding='utf-8').read()
+start = s.index('OPENCODE_STARTED_AT=$(date +%s)')
+spawn = s.index('timeout --signal=TERM --kill-after=30s "$RUN_REMAIN"', start)
+begin = s.index('OPENCODE_ACTIVE_START_FILE', start)
+wait = s.index('wait "$HOST_WRAPPER_PID"', spawn)
+record = s.index('>> "$OPENCODE_ACTIVE_FILE"', wait)
+rm = s.index('rm -f "$OPENCODE_ACTIVE_START_FILE"', wait)
+ok = start < begin < spawn < wait < record < rm
+sys.exit(0 if ok else 1)
+PY2
+ck "R3946: 启动标记早于宿主 spawn，结束区间在宿主 wait 后记录再移除启动标记" $?
 
 if [ "$fail" -eq 0 ]; then
   echo "runtime-deadline: PASS ($total checks)"

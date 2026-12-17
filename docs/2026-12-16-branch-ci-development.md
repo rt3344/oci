@@ -22,7 +22,7 @@ OpenCode 预算，要么测试失败留在 main 上等下一轮才发现。
   - 触发：`push` 任意非 main 分支；也可 `workflow_dispatch`。
   - 权限：`contents: read`，**不使用任何 secrets**，不跑 restore/OpenCode。
   - 并发：同一分支新 push 取消旧 run（`cancel-in-progress: true`）。
-  - 不写 `CI_RUN_BUDGET_LEDGER`，不占用滚动 12h 的 3600s 预算。
+  - 不读写 `CI_RUN_BUDGET_LEDGER`，不占用 CI 运行预算，也不触发 watchdog 的 /start 唤醒。
 - `iterate.yml` 的登记测试列表保持不变：`test-registry.test.sh` 仍要求每个
   `*.test.sh` 出现在 `iterate.yml`（生产轮开始前的最后一道门）；分支 CI
   用自动发现覆盖同一批测试，两边不会因为分支 CI 新增测试而漂移。

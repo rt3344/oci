@@ -59,6 +59,16 @@ say() { printf '%s\n' "$*" | redact; }
 if [ "${RUN_OPENCODE_HOT_ATTEMPT:-0}" = "0" ]; then
   echo "OPENCODE_START_T0=$(date +%s)" >> "$GITHUB_ENV"
 fi
+# R3946: the run budget charges ONLY actual OpenCode process runtime. Record
+# one `start:end` line per local OpenCode attempt (a hot-switch exec appends
+# the next attempt to the same file); failure_guard passes these intervals to
+# run-budget.sh finalize. The start marker catches a step killed mid-attempt.
+OPENCODE_ACTIVE_FILE="$RUNNER_TEMP/opencode-active-intervals"
+OPENCODE_ACTIVE_START_FILE="$RUNNER_TEMP/opencode-active-start"
+if [ "${RUN_OPENCODE_HOT_ATTEMPT:-0}" = "0" ]; then
+  : > "$OPENCODE_ACTIVE_FILE"
+  rm -f "$OPENCODE_ACTIVE_START_FILE"
+fi
 RUN_LOG="$RUNNER_TEMP/opencode-run.log"
 # R3864: 插件日志路径与桥同源（桥读 AC_TAP_PATH）。这里只解析一次，
 # 诊断/发布/空档采样都引用 $PLUGIN_LOG，避免三处各写默认值后漂移。
@@ -699,25 +709,17 @@ else
       fi
       ;;
   esac
-  # R3911: the rolling 12h run budget hands down an absolute deadline computed
-  # before restore/select; it can only shorten (never extend) this round's
-  # deadline, and hot-switch exec keeps the already-shortened value.
-  RUN_BUDGET_DEADLINE="${CI_RUN_BUDGET_DEADLINE:-}"
-  case "$RUN_BUDGET_DEADLINE" in
-    ''|*[!0-9]*) ;;
-    *)
-      if [ "$RUN_BUDGET_DEADLINE" -gt 0 ] && [ "$RUN_BUDGET_DEADLINE" -lt "$RUN_OPENCODE_DEADLINE" ]; then
-        RUN_OPENCODE_DEADLINE=$RUN_BUDGET_DEADLINE
-      fi
-      ;;
-  esac
 fi
 export RUN_OPENCODE_DEADLINE
 if [ "${RUN_OPENCODE_HOT_ATTEMPT:-0}" = "0" ] && [ -n "${GITHUB_ENV:-}" ]; then
   echo "RUN_OPENCODE_DEADLINE=$RUN_OPENCODE_DEADLINE" >> "$GITHUB_ENV"
 fi
 say "run deadline: epoch=$RUN_OPENCODE_DEADLINE budget=${BUDGET}s job_cap=${CI_JOB_HARD_CAP_SECONDS}s exit_margin=${RUN_OPENCODE_EXIT_MARGIN}s"
-[ -n "${CI_RUN_BUDGET_DEADLINE:-}" ] && say "run budget deadline: epoch=${CI_RUN_BUDGET_DEADLINE} (rolling 12h cap)"
+# R3946: the run-budget deadline is anchored to the actual OpenCode launch
+# (CI_RUN_BUDGET_DEADLINE_OFFSET), not to job/restore setup. It is applied
+# once in the attempt that starts OpenCode and then inherited across hot exec.
+# R3946: only actual OpenCode runtime is charged by run-budget finalize; the
+# active interval files are initialized at the top of this script.
 # 给所有 timeout / 热切换闸共用同一个剩余时间口径，避免各处自行 date +%s 漂移。
 remaining_seconds() {
   local now rem
@@ -1139,8 +1141,29 @@ else
   say "log level: $OPENCODE_LOG_LEVEL (override with OPENCODE_LOG_LEVEL)"
   start_step_gap_probe
   export EGRESS_HOT_RELOAD_PID="${HOT_RELOAD_PID:-}"
-  # R2940：无论是否显式 BUDGET，都只跑绝对截止时间内剩下的秒数。热切换 exec
-  # 后不会重置；剩余时间用尽时按预算到期的正常轮次收尾，不硬杀 job。
+  # R2940/R3946：无论是否显式 BUDGET，都只跑绝对截止时间内剩下的秒数。热切换
+  # exec 后不会重置；剩余时间用尽时按预算到期的正常轮次收尾，不硬杀 job。
+  # R3946: anchor the run-budget deadline at the ACTUAL OpenCode launch on the
+  # first attempt. Setup before this point is not charged to the budget and
+  # must not shorten the OpenCode runtime. Hot exec inherits the exported
+  # absolute deadline (never re-anchored).
+  if [ "${RUN_OPENCODE_HOT_ATTEMPT:-0}" = "0" ]; then
+    case "${CI_RUN_BUDGET_DEADLINE_OFFSET:-}" in
+      ''|*[!0-9]*) ;;
+      *)
+        _budget_anchor_now=$(date +%s)
+        _budget_deadline=$(( _budget_anchor_now + CI_RUN_BUDGET_DEADLINE_OFFSET ))
+        if [ "$_budget_deadline" -lt "$RUN_OPENCODE_DEADLINE" ]; then
+          RUN_OPENCODE_DEADLINE=$_budget_deadline
+          export RUN_OPENCODE_DEADLINE
+          if [ -n "${GITHUB_ENV:-}" ]; then
+            echo "RUN_OPENCODE_DEADLINE=$RUN_OPENCODE_DEADLINE" >> "$GITHUB_ENV"
+          fi
+          say "run budget deadline anchored at opencode start: epoch=$RUN_OPENCODE_DEADLINE offset=${CI_RUN_BUDGET_DEADLINE_OFFSET}s"
+        fi
+        ;;
+    esac
+  fi
   RUN_REMAIN=$(remaining_seconds)
   # R3567: how long the host actually ran. `timeout` reports 124 both for its
   # own deadline and for a child that died from the signal it manages, so the
@@ -1151,6 +1174,10 @@ else
     RC=124
   else
     say "opencode attempt: remaining=${RUN_REMAIN}s (deadline=$RUN_OPENCODE_DEADLINE)"
+    # R3946: this timestamp is the actual OpenCode launch boundary recorded
+    # for budget finalize (not job setup, not post-run teardown).
+    OPENCODE_STARTED_AT=$(date +%s)
+    printf '%s\n' "$OPENCODE_STARTED_AT" > "$OPENCODE_ACTIVE_START_FILE"
     # R3567: run the host in the background only to record its pid. Watchers
     # used to stop it with `pkill -f 'opencode --standalone'`, which matches any
     # such host on the machine (2026-12-09: a sibling test killed the live round
@@ -1186,7 +1213,6 @@ else
     [ -n "${HOST_PID:-}" ] && child_st=$(host_start_time "$HOST_PID")
     printf '%s %s %s %s\n' "$HOST_WRAPPER_PID" "${HOST_PID:-0}" \
       "${host_st:-0}" "${child_st:-0}" > "$EGRESS_DIR/host.pid"
-    OPENCODE_STARTED_AT=$(date +%s)
     # R3570: supervise the watcher for the whole host lifetime, not just startup.
     # R3787: pass the stuck marker so a KILL-proof host ends the step instead of
     # parking the runner until the job cap.
@@ -1258,7 +1284,13 @@ else
     [ "$HOST_SUPERVISE" = "lost" ] && RC=1
     [ "$HOST_SUPERVISE" = "stuck" ] && RC=1
     [ "$HOST_SUPERVISE" = "stalled" ] && RC=1
-    OPENCODE_ELAPSED=$(( $(date +%s) - OPENCODE_STARTED_AT ))
+    OPENCODE_ENDED_AT=$(date +%s)
+    OPENCODE_ELAPSED=$(( OPENCODE_ENDED_AT - OPENCODE_STARTED_AT ))
+    if [ "$OPENCODE_ELAPSED" -lt 0 ] 2>/dev/null; then OPENCODE_ELAPSED=0; fi
+    # R3946: record this attempt's actual runtime for run-budget finalize.
+    printf '%s:%s\n' "$OPENCODE_STARTED_AT" "$(( OPENCODE_STARTED_AT + OPENCODE_ELAPSED ))" >> "$OPENCODE_ACTIVE_FILE"
+    rm -f "$OPENCODE_ACTIVE_START_FILE"
+    say "opencode runtime: start=$OPENCODE_STARTED_AT end=$(( OPENCODE_STARTED_AT + OPENCODE_ELAPSED )) elapsed=${OPENCODE_ELAPSED}s"
   fi
 fi
 # ── R2895/R3470/R3477: hot-switch start/completion cards ─────────────────

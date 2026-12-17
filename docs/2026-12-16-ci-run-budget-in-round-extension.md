@@ -3,6 +3,7 @@
 日期：2026-12-16
 
 > 状态（R3914）：**未实现**。当前生产仍是 R3911/R3914 的固定 deadline。
+> 后续（R3916/R3946）：轮内额度由渐进恢复模型统一处理，本设计不再实施；现行规则见 `2026-12-16-ci-run-budget-gradual-recovery.md`。
 > 设计里的 `extend` 只允许使用 `usage_at(now)` 已经滑出的额度，且续期后
 > 任意滚动窗口必须仍 `<= limit`；不得提前借未来额度。实现前必须补齐
 > `run-budget.test.sh` 与 `runtime-deadline.test.sh` 的超支负例。

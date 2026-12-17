@@ -2,6 +2,8 @@
 
 日期：2026-12-15（R3911）
 
+> 历史文档：R3916/R3946 已改为渐进恢复（每 10 秒恢复 1 秒）、自动启动需满 1 小时、用户启动需 30 分钟（不足归零）、只计实际 OpenCode 运行时间；`CI_RUN_BUDGET_WINDOW_SECONDS`、`CI_RUN_BUDGET_MIN_START_SECONDS`、`--current`、`CI_RUN_BUDGET_DEADLINE` 均已移除。现行规则见 `2026-12-16-ci-run-budget-gradual-recovery.md`。
+
 ## 问题
 
 旧的时长限制只约束**单轮**：
