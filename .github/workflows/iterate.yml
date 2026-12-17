@@ -544,6 +544,12 @@ jobs:
         # workflow/watchdog wiring that holds relay without pausing the loop.
         run: timeout 300 bash .github/scripts/run-budget.test.sh
 
+      - name: Self-test Telegram /start wake
+        # R3945: the watchdog's read-only getUpdates peek must only wake CI for
+        # /start from an allowed primary-Bot chat, and must fail closed on
+        # Telegram/JSON/credential errors. Static checks lock the watchdog order.
+        run: timeout 300 bash .github/scripts/tg-start-wake.test.sh
+
       - name: Self-test host tool switch
         # R2938/R3792: the launch script provides the env default; the bridge's
         # menu file (tg-file-tool.json) overrides it and env=0 stays a hard gate.

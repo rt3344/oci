@@ -81,6 +81,10 @@ jobs:
           fetch-depth: 1
           ref: main
       - name: Dispatch iterate when the loop is gone
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_ALLOWED_CHAT: ${{ secrets.TG_ALLOWED_CHAT }}
+          TG_PUSH_CHAT: ${{ secrets.TG_PUSH_CHAT }}
         run: |
           set -euo pipefail
           repo="${{ github.repository }}"
@@ -89,11 +93,6 @@ jobs:
           # so scheduled workflows executed stale code. The dispatch below is
           # pinned to main regardless of the default branch.
           echo "watchdog ref check: ref=${{ github.ref_name }} default_branch=${{ github.event.repository.default_branch }}"
-          paused=$(gh variable get CI_LOOP_PAUSED --repo "$repo" 2>/dev/null || echo false)
-          if [ "$paused" = "true" ]; then
-            echo "CI_LOOP_PAUSED=true; watchdog will not restart the loop"
-            exit 0
-          fi
           # queued / in_progress / pending / waiting are all "a successor exists".
           live=$(gh run list --repo "$repo" --workflow iterate.yml --limit 20 \
                    --json status --jq '[.[] | select(.status == "in_progress" or .status == "queued" or .status == "pending" or .status == "waiting" or .status == "requested")] | length')
@@ -101,15 +100,45 @@ jobs:
             echo "iterate alive: $live run(s) in flight; nothing to do"
             exit 0
           fi
-          # R2512（运营者：取消 CI 时不应该自动启动新一轮 CI）：如果最近一次 run
-          # 是被取消的，即使 failure_guard 没来得及置 pause（例如 job 被强杀），
-          # watchdog 也把它当作运营者停止信号，不自动重启。手动 dispatch 仍是恢复入口。
-          latest=$(gh run list --repo "$repo" --workflow iterate.yml --limit 1 \
-                     --json conclusion --jq '.[0].conclusion // ""' 2>/dev/null || echo "")
-          if [ "$latest" = "cancelled" ]; then
-            gh variable set CI_LOOP_PAUSED --body true --repo "$repo" >/dev/null 2>&1 || true
-            echo "::notice::latest iterate run was cancelled; treating it as an operator stop (no restart)"
-            exit 0
+          # R3945: only peek Telegram when no iterate run is in flight (a live
+          # bridge owns the primary Bot's getUpdates queue; concurrent polling
+          # would 409). A non-consuming negative-offset peek detects an operator
+          # /start sent while the loop was stopped. It is an explicit wake signal
+          # that overrides the pause/cancelled holds below, but NOT the disabled
+          # workflow or budget gates further down.
+          wake=false
+          if [ -f .github/scripts/tg-start-wake.sh ]; then
+            if wake_out=$(bash .github/scripts/tg-start-wake.sh 2>&1); then
+              printf '%s\n' "$wake_out" | grep -v '^wake=' || true
+              if printf '%s\n' "$wake_out" | grep -qx 'wake=true'; then
+                wake=true
+                echo "::notice::/start from an allowed primary-Bot chat detected; treating it as an explicit wake signal"
+              fi
+            else
+              printf '%s\n' "$wake_out" || true
+              echo "::warning::/start wake poll failed; continuing with the normal pause/cancel checks"
+            fi
+          else
+            echo "::warning::tg-start-wake.sh missing; /start wake check skipped (fail-closed)"
+          fi
+          if [ "$wake" != "true" ]; then
+            paused=$(gh variable get CI_LOOP_PAUSED --repo "$repo" 2>/dev/null || echo false)
+            if [ "$paused" = "true" ]; then
+              echo "CI_LOOP_PAUSED=true; watchdog will not restart the loop"
+              exit 0
+            fi
+            # R2512（运营者：取消 CI 时不应该自动启动新一轮 CI）：如果最近一次 run
+            # 是被取消的，即使 failure_guard 没来得及置 pause（例如 job 被强杀），
+            # watchdog 也把它当作运营者停止信号，不自动重启。手动 dispatch 仍是恢复入口。
+            latest=$(gh run list --repo "$repo" --workflow iterate.yml --limit 1 \
+                       --json conclusion --jq '.[0].conclusion // ""' 2>/dev/null || echo "")
+            if [ "$latest" = "cancelled" ]; then
+              gh variable set CI_LOOP_PAUSED --body true --repo "$repo" >/dev/null 2>&1 || true
+              echo "::notice::latest iterate run was cancelled; treating it as an operator stop (no restart)"
+              exit 0
+            fi
+          else
+            echo "::notice::/start overrides CI_LOOP_PAUSED/cancelled hold; workflow state and budget gates still apply"
           fi
           # A disabled workflow cannot be dispatched (R921: 422 disabled workflow).
           # `gh workflow view` has no --json in the runner's gh; list supports it.
