@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import calendar
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -14,7 +16,7 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS))
 
-from snapshot.config import Config  # noqa: E402
+from snapshot.config import Config, require_repo  # noqa: E402
 from snapshot.envsync import BranchInfo  # noqa: E402
 from snapshot.restore import (  # noqa: E402
     EnvCandidate,
@@ -27,7 +29,13 @@ from snapshot.restore import (  # noqa: E402
     restore_env,
 )
 from snapshot.targets_index import entries_for_capture  # noqa: E402
-from snapshot.util import IntegrityError, SnapshotError  # noqa: E402
+from snapshot.util import (  # noqa: E402
+    IntegrityError,
+    SnapshotError,
+    github_repo_slug,
+    github_slug_from_dir,
+    repo_slug,
+)
 
 
 def _iso(epoch: int) -> str:
@@ -314,6 +322,90 @@ class ConfigCompatibilityTest(unittest.TestCase):
         self.assertEqual(cfg.env_sync_origin, "file:///tmp/seed-origin.git")
         self.assertEqual(cfg.seed_fetch_timeout, 17.0)
         self.assertEqual(cfg.clone_timeout, 23.0)
+
+
+class RepoSlugResolutionTest(unittest.TestCase):
+    """R3947: a migration must not require editing a pinned owner/repo."""
+
+    def setUp(self) -> None:
+        if not shutil.which("git"):
+            self.skipTest("git is required")
+        self.tmp = Path(tempfile.mkdtemp(prefix="snap-repo-"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, True))
+
+    def _checkout(self, name: str, origin: str) -> Path:
+        d = self.tmp / name
+        d.mkdir()
+        subprocess.run(["git", "init", "-q", str(d)], check=True)
+        subprocess.run(
+            ["git", "-C", str(d), "remote", "add", "origin", origin],
+            check=True,
+        )
+        return d
+
+    def _config(self, sessions: Path, **extra: str) -> Config:
+        env = {
+            "HOME": str(self.tmp / "home"),
+            "PATH": os.environ.get("PATH", ""),
+            "SESSIONS_DIR": str(sessions),
+            "TARGETS_DIR": str(self.tmp / "targets"),
+        }
+        env.update(extra)
+        with mock.patch.dict(os.environ, env, clear=True):
+            return Config.from_env()
+
+    def test_parses_every_remote_form_the_workflows_use(self) -> None:
+        cases = {
+            "https://github.com/new-owner/ocs.git": "new-owner/ocs",
+            "git@github.com:new-owner/ocs.git": "new-owner/ocs",
+            "ssh://git@github.com/new-owner/ocs.git": "new-owner/ocs",
+            "https://x-access-token:secret@github.com/new-owner/ocs.git": "new-owner/ocs",
+        }
+        for url, want in cases.items():
+            with self.subTest(url=url):
+                self.assertEqual(repo_slug(url), want)
+                self.assertEqual(github_repo_slug(url), want)
+
+    def test_non_github_origins_are_not_derivation_sources(self) -> None:
+        for url in (
+            "file:///tmp/new-owner/ocs.git",
+            "https://gitlab.com/new-owner/ocs.git",
+            "not-a-remote",
+            "",
+        ):
+            with self.subTest(url=url):
+                self.assertIsNone(github_repo_slug(url))
+
+    def test_sessions_repo_is_derived_from_checkout_origin(self) -> None:
+        sessions = self._checkout(
+            "sessions-https", "https://github.com/new-owner/ocs.git"
+        )
+        cfg = self._config(sessions)
+        self.assertEqual(cfg.repo, "new-owner/ocs")
+        self.assertEqual(
+            cfg.env_sync_origin, "https://github.com/new-owner/ocs.git"
+        )
+
+        ssh_sessions = self._checkout(
+            "sessions-ssh", "git@github.com:next-owner/ocs.git"
+        )
+        self.assertEqual(self._config(ssh_sessions).repo, "next-owner/ocs")
+
+    def test_explicit_sessions_repo_wins(self) -> None:
+        sessions = self._checkout(
+            "sessions-explicit", "https://github.com/new-owner/ocs.git"
+        )
+        cfg = self._config(sessions, SESSIONS_REPO="staging/ocs")
+        self.assertEqual(cfg.repo, "staging/ocs")
+
+    def test_unresolvable_repo_fails_closed_at_the_cli_boundary(self) -> None:
+        sessions = self.tmp / "sessions-empty"
+        sessions.mkdir()
+        cfg = self._config(sessions)
+        self.assertEqual(cfg.repo, "")
+        self.assertEqual(cfg.env_sync_origin, "")
+        with self.assertRaises(SnapshotError):
+            require_repo(cfg)
 
 
 if __name__ == "__main__":

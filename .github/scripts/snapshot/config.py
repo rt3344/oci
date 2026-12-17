@@ -12,7 +12,13 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .util import env_flag, parse_size, timeout_value
+from .util import (
+    die,
+    env_flag,
+    github_slug_from_dir,
+    parse_size,
+    timeout_value,
+)
 
 
 def _workspace() -> Path:
@@ -73,7 +79,13 @@ class Config:
         workspace = Path(overrides.get("workspace") or _workspace())
         scripts = Path(overrides.get("scripts_dir") or workspace / ".github" / "scripts")
         state = Path(env.get("SNAPSHOT_STATE_DIR") or "/tmp/opencode/snapshot")
-        repo = env.get("SESSIONS_REPO") or "Hi0721yep/ocs"
+        # R3947: no pinned slug. The workflow normally passes SESSIONS_REPO;
+        # when the variable is missing (a migration prerequisite), the cloned
+        # sessions checkout's GitHub origin is the next authority. Resolve once
+        # here because callers may mutate the process environment later.
+        repo = (env.get("SESSIONS_REPO") or "").strip() or (
+            github_slug_from_dir(sessions) or ""
+        )
         tag = env.get("SNAPSHOT_TAG") or env.get("ENV_TAG") or "env"
         fallback = env.get("SESSIONS_FALLBACK_TAG") or "env-safe"
         split = parse_size(env.get("SNAPSHOT_SPLIT_SIZE") or env.get("SPLIT_SIZE") or "256m")
@@ -136,7 +148,7 @@ class Config:
             # helper and by operator runbooks.
             env_sync_origin=env.get("ENV_SYNC_ORIGIN")
             or env.get("ENV_SYNC_SEED_ORIGIN")
-            or f"https://github.com/{repo}.git",
+            or (f"https://github.com/{repo}.git" if repo else ""),
             network_deadline=timeout_value("SNAPSHOT_NETWORK_DEADLINE", 600),
             restore_env_deadline=timeout_value("RESTORE_ENV_DEADLINE", 720),
             restore_targets_deadline=timeout_value("RESTORE_TARGETS_DEADLINE", 480),
@@ -164,8 +176,18 @@ class Config:
         )
 
 
+def require_repo(cfg: Config) -> Config:
+    """Fail closed before any release/network call when the repo is unknown."""
+    if not cfg.repo:
+        die(
+            "SESSIONS_REPO is unset and SESSIONS_DIR has no GitHub origin; "
+            "set SESSIONS_REPO=<owner>/<repo> (refusing to guess)"
+        )
+    return cfg
+
+
 def main_config() -> Config:
-    cfg = Config.from_env()
+    cfg = require_repo(Config.from_env())
     # Keep Python's default stdout unbuffered enough for the GitHub log to show
     # progress while a 500 MiB archive is being written.
     if hasattr(sys.stdout, "reconfigure"):

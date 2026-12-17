@@ -51,6 +51,77 @@ def which(name: str) -> str | None:
     return shutil.which(name)
 
 
+_GITHUB_HOSTS = frozenset({"github.com", "www.github.com"})
+_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+def repo_slug(url: str | None) -> str | None:
+    """Return ``owner/repo`` from a git remote URL or path.
+
+    Deliberately host-agnostic: the destructive-reset regression uses local
+    bare remotes.  Production defaults must use :func:`github_repo_slug` so a
+    local path can never become an upload target.
+    """
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    raw = raw.split()[0].split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    if raw.endswith(".git"):
+        raw = raw[:-4]
+    if "://" in raw:
+        path = raw.split("://", 1)[1]
+    elif "@" in raw and ":" in raw.split("@", 1)[1]:
+        path = raw.split("@", 1)[1].split(":", 1)[1]
+    else:
+        path = raw
+    parts = [p for p in path.split("/") if p]
+    if len(parts) < 2:
+        return None
+    slug = "/".join(parts[-2:])
+    return slug if _SLUG_RE.match(slug) else None
+
+
+def _remote_host(url: str) -> str | None:
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    if "://" in raw:
+        authority = raw.split("://", 1)[1].split("/", 1)[0]
+    elif "@" in raw and ":" in raw.split("@", 1)[1]:
+        authority = raw.split("@", 1)[1].split(":", 1)[0]
+    else:
+        return None
+    authority = authority.rsplit("@", 1)[-1]
+    return authority.split(":", 1)[0].lower() or None
+
+
+def github_repo_slug(url: str | None) -> str | None:
+    """Parse ``owner/repo`` only when the remote host is github.com."""
+    host = _remote_host(url or "")
+    if host not in _GITHUB_HOSTS:
+        return None
+    return repo_slug(url)
+
+
+def github_slug_from_dir(path: Path | str | None) -> str | None:
+    """Read ``origin`` from a checkout and return its GitHub ``owner/repo``."""
+    if not path:
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(path), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return github_repo_slug(proc.stdout)
+
+
 def require_tools(names: Sequence[str], *, label: str = "snapshot") -> None:
     """Fail before doing work when an external dependency is absent.
 

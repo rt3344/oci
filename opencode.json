@@ -375,11 +375,11 @@
   },
   "permission": {
     "external_directory": {
-      "/home/runner/work/sessions/**": "allow",
-      "/home/runner/work/targets/**": "allow",
-      "/home/runner/.opencode/**": "allow",
-      "/home/runner/.config/opencode/**": "allow",
-      "/home/runner/.opencode/tg.env": "deny"
+      "$HOME/work/sessions/**": "allow",
+      "$HOME/work/targets/**": "allow",
+      "$HOME/.opencode/**": "allow",
+      "$HOME/.config/opencode/**": "allow",
+      "$HOME/.opencode/tg.env": "deny"
     },
     "doom_loop": "allow",
     "bash": "allow",

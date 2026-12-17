@@ -111,9 +111,20 @@ def main():
     # R3796: the repo config is the only source of alias providers. A stalled
     # upstream must abort in ~2 minutes instead of the 300s defaults (the
     # 2026-12-13 04:50 silence ran 400s before the host even retried).
-    repo_providers = json.loads(
+    # R3947: permission paths must follow $HOME, not a fixed runner user.
+    repo_cfg = json.loads(
         (Path(MERGE).resolve().parents[2] / "opencode.json").read_text(encoding="utf-8")
-    ).get("providers", {})
+    )
+    repo_providers = repo_cfg.get("providers", {})
+    ext_dirs = (repo_cfg.get("permission") or {}).get("external_directory") or {}
+    ck(
+        "permission paths follow $HOME instead of a fixed runner user",
+        ext_dirs.get("$HOME/work/sessions/**") == "allow"
+        and ext_dirs.get("$HOME/work/targets/**") == "allow"
+        and ext_dirs.get("$HOME/.opencode/tg.env") == "deny"
+        and not any(str(key).startswith("/home/") for key in ext_dirs),
+        ext_dirs,
+    )
     bad_timeouts = {}
     for name, prov in repo_providers.items():
         settings = prov.get("settings") or {}

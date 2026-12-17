@@ -13,16 +13,20 @@ set +e
 # force-pushing the wrong repository. Refuse to touch anything unless the
 # target is provably the sessions repo.
 die() { echo "::error::rebuild-baseline: $*" >&2; exit 1; }
+. "$(dirname "$0")/repo-slug.sh"
 [ -n "${SESSIONS_DIR:-}" ] || die "SESSIONS_DIR is empty; refusing destructive reset"
 case "$SESSIONS_DIR" in /*) ;; *) die "SESSIONS_DIR is not absolute: $SESSIONS_DIR" ;; esac
 [ -d "$SESSIONS_DIR/.git" ] || die "no git checkout at $SESSIONS_DIR (clone failed?); refusing destructive reset"
 cd "$SESSIONS_DIR" || die "cannot cd to $SESSIONS_DIR"
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "$SESSIONS_DIR is not a git work tree"
 origin_url=$(git remote get-url origin 2>/dev/null || true)
-case "$origin_url" in
-  *Hi0721yep/ocs*|*RT334-Git/ocs*|*opencode-sessions*) ;;
-  *) die "origin is '$origin_url', not the sessions repo; refusing destructive reset" ;;
-esac
+# R3947: compare the parsed owner/repo with the repository the clone step used.
+# The previous literal allowlist had to be edited on every account migration;
+# a stale list either refused the real repo or accepted a lookalike path.
+[ -n "${SESSIONS_REPO:-}" ] || die "SESSIONS_REPO is empty; cannot verify origin '$origin_url'; refusing destructive reset"
+origin_slug=$(repo_slug_from_url "$origin_url" 2>/dev/null || true)
+[ "$origin_slug" = "$SESSIONS_REPO" ] \
+  || die "origin is '$origin_url' (slug '${origin_slug:-unparsed}'), expected sessions repo '$SESSIONS_REPO'; refusing destructive reset"
 git checkout --detach HEAD >/dev/null 2>&1 || die "cannot detach HEAD"
 git branch -D baseline-reset >/dev/null 2>&1 || true
 git checkout --orphan baseline-reset >/dev/null 2>&1 || die "cannot create orphan baseline branch"

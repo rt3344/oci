@@ -951,7 +951,7 @@ chosen source. This preserves `/addbots` tokens when a release fallback is used.
 | `HOME` | process home | environment root |
 | `SESSIONS_DIR` | `$HOME/work/sessions` | records and `opencode` checkout |
 | `TARGETS_DIR` | `$HOME/work/targets` | target workspaces |
-| `SESSIONS_REPO` | `Hi0721yep/ocs` | release repository |
+| `SESSIONS_REPO` | derived from `SESSIONS_DIR` origin | release repository; explicit override wins, unresolvable origin fails closed |
 | `SNAPSHOT_STATE_DIR` | `/tmp/opencode/snapshot` | build/download staging |
 | `SNAPSHOT_TAG` / `ENV_TAG` | `env` | primary release tag |
 | `SESSIONS_FALLBACK_TAG` | `env-safe` | insurance release tag |

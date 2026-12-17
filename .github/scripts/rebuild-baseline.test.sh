@@ -30,12 +30,13 @@ export HOME="$tmp/home"
 git config --file "$HOME/.gitconfig" user.name t
 git config --file "$HOME/.gitconfig" user.email t@example.invalid
 
-run() { # run <SESSIONS_DIR-or-empty> -> sets OUT, RC
-  if [ -z "${1-}" ]; then
-    OUT=$(env -u SESSIONS_DIR HOME="$HOME" GIT_CONFIG_NOSYSTEM=1 \
+run() { # run <SESSIONS_DIR-or-empty> [expected-repo] -> sets OUT, RC
+  local dir="${1-}" expected="${2:-test-owner/ocs}"
+  if [ -z "$dir" ]; then
+    OUT=$(env -u SESSIONS_DIR HOME="$HOME" GIT_CONFIG_NOSYSTEM=1 SESSIONS_REPO="$expected" \
             timeout 120 bash "$S" 2>&1); RC=$?
   else
-    OUT=$(SESSIONS_DIR="$1" HOME="$HOME" GIT_CONFIG_NOSYSTEM=1 \
+    OUT=$(SESSIONS_DIR="$dir" HOME="$HOME" GIT_CONFIG_NOSYSTEM=1 SESSIONS_REPO="$expected" \
             timeout 120 bash "$S" 2>&1); RC=$?
   fi
 }
@@ -94,15 +95,27 @@ ck ".git that is not a repo is refused" "$([ "$RC" -eq 1 ] && echo 0 || echo 1)"
 ck "broken .git reports not-a-work-tree" "$(grep -q 'is not a git work tree' <<<"$OUT" && echo 0 || echo 1)"
 ck "broken .git keeps the working tree" "$([ -f "$tmp/broken-git/SENTINEL" ] && echo 0 || echo 1)"
 
-bare="$tmp/opencode-sessions.git"
+# The guard parses owner/repo from the origin; the local bare remote is laid
+# out with the same two components so the success path is realistic.
+bare="$tmp/test-owner/ocs.git"
+mkdir -p "$(dirname "$bare")"
 mk_bare "$bare"
 before_main="$(sha "$bare" refs/heads/main)"
 
 d="$tmp/no-origin"; mk_repo "$d" ""
 run "$d"
 ck "missing origin is refused" "$([ "$RC" -eq 1 ] && echo 0 || echo 1)"
-ck "missing origin names the wrong-repo guard" "$(grep -q 'not the sessions repo' <<<"$OUT" && echo 0 || echo 1)"
+ck "missing origin names the wrong-repo guard" "$(grep -q 'expected sessions repo' <<<"$OUT" && echo 0 || echo 1)"
 ck "missing origin wipes nothing" "$([ -f "$d/SENTINEL" ] && [ -f "$d/sessions/a.json" ] && echo 0 || echo 1)"
+
+# R3947: the clone step passes $SESSIONS_REPO; without it the origin cannot be
+# verified, so the destructive reset must fail closed instead of guessing.
+d="$tmp/no-expected"; mk_repo "$d" "$bare"
+OUT=$(env -u SESSIONS_REPO SESSIONS_DIR="$d" HOME="$HOME" GIT_CONFIG_NOSYSTEM=1 \
+        timeout 120 bash "$S" 2>&1); RC=$?
+ck "empty SESSIONS_REPO is refused" "$([ "$RC" -eq 1 ] && echo 0 || echo 1)"
+ck "empty SESSIONS_REPO names the reason" "$(grep -q 'SESSIONS_REPO is empty' <<<"$OUT" && echo 0 || echo 1)"
+ck "empty SESSIONS_REPO wipes nothing" "$([ -f "$d/SENTINEL" ] && echo 0 || echo 1)"
 
 d="$tmp/wrong-origin"; mk_repo "$d" "https://github.com/someone/else.git"
 run "$d"
@@ -147,11 +160,23 @@ ck "remote baseline tag matches the new main" "$([ -n "$main_sha" ] && [ "$(sha 
 ck "local repo ends on main with a clean tree" \
    "$([ "$(git -C "$d" symbolic-ref --short HEAD 2>/dev/null)" = "main" ] && [ -z "$(git -C "$d" status --porcelain 2>/dev/null)" ] && echo 0 || echo 1)"
 
+# ------------------------------------------------------------- owner migration
+# R3947: this is the regression the old literal allowlist kept failing -- a new
+# owner/repo must reset/push with only the workflow variable changed.
+new_bare="$tmp/new-owner/ocs.git"
+mkdir -p "$(dirname "$new_bare")"
+mk_bare "$new_bare"
+d="$tmp/new-owner-repo"; mk_repo "$d" "$new_bare"
+run "$d" "new-owner/ocs"
+ck "new owner is accepted without editing the script" "$([ "$RC" -eq 0 ] && echo 0 || echo 1)"
+ck "new owner pushed the baseline" \
+   "$([ "$(git -C "$new_bare" rev-list --count main 2>/dev/null)" = "1" ] && echo 0 || echo 1)"
+
 # ------------------------------------------------------------------ push failure
 # A push that cannot succeed must fail the step: reporting success would leave
 # the operator believing the reset landed while the remote still holds the old
 # baseline. `sleep 4` between the five attempts bounds this at ~20s.
-d="$tmp/push-fail"; mk_repo "$d" "$tmp/dead-opencode-sessions.git"
+d="$tmp/push-fail"; mk_repo "$d" "$tmp/dead-remote/test-owner/ocs.git"
 run "$d"
 ck "unreachable origin fails the reset" "$([ "$RC" -eq 1 ] && echo 0 || echo 1)"
 ck "push failure is reported after all attempts" "$(grep -q 'failed after 5 attempts' <<<"$OUT" && echo 0 || echo 1)"
@@ -159,6 +184,21 @@ ck "push failure is not reported as success" "$(grep -q 'baseline pushed (single
 
 # ------------------------------------------------------------- workflow wiring
 ck "workflow runs rebuild-baseline.test.sh" "$(grep -qF 'rebuild-baseline.test.sh' "$YML" && echo 0 || echo 1)"
+
+# R3947: the guard must not grow a new owner allowlist. The parser itself is
+# exercised above through real invocations; these checks pin the wiring and the
+# remote forms that `gh repo clone` / token helpers produce.
+ck "guard compares the parsed slug with SESSIONS_REPO" \
+  "$(grep -qF 'repo_slug_from_url "$origin_url"' "$S" \
+     && grep -qF 'expected sessions repo' "$S" \
+     && echo 0 || echo 1)"
+. "$HERE/repo-slug.sh"
+ck "parser handles HTTPS clone URL" \
+  "$([ "$(repo_slug_from_url 'https://github.com/new-owner/ocs.git' || true)" = 'new-owner/ocs' ] && echo 0 || echo 1)"
+ck "parser handles scp-style SSH origin" \
+  "$([ "$(repo_slug_from_url 'git@github.com:new-owner/ocs.git' || true)" = 'new-owner/ocs' ] && echo 0 || echo 1)"
+ck "parser handles token-embedded HTTPS origin" \
+  "$([ "$(repo_slug_from_url 'https://x-access-token:secret@github.com/new-owner/ocs.git' || true)" = 'new-owner/ocs' ] && echo 0 || echo 1)"
 
 if [ "$fail" -ne 0 ]; then
   echo "rebuild-baseline: FAIL"
