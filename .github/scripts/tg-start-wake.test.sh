@@ -143,7 +143,8 @@ checks.append(("pause/cancel checks are conditional on wake=false",
 checks.append(("workflow-disabled gate still precedes dispatch",
                wd.index('state=$(gh workflow list') < wd.index('gh workflow run iterate.yml')))
 checks.append(("budget gate uses the selected mode and still precedes dispatch",
-               wd.index('run-budget.sh check --mode "$budget_mode"') < wd.index('gh workflow run iterate.yml')))
+               'run-budget.sh check --mode "$budget_mode" --repo "$repo"' in wd
+               and wd.index('run-budget.sh check --mode "$budget_mode" --repo "$repo"') < wd.index('gh workflow run iterate.yml')))
 checks.append(("dispatch remains a manual workflow_dispatch on main with source marker",
                'gh workflow run iterate.yml -f resume=true -f "start_source=$dispatch_src" --ref main --repo "$repo"' in wd))
 checks.append(("/start wake is a user start and normal watchdog dispatch is auto",
@@ -151,6 +152,12 @@ checks.append(("/start wake is a user start and normal watchdog dispatch is auto
                and 'if [ "$wake" = "true" ]; then' in wd
                and 'budget_mode="user"' in wd and 'dispatch_src="user"' in wd
                and wd.index('dispatch_src="user"') < wd.index('gh workflow run iterate.yml')))
+checks.append(("/start wake gets the 30m user gate and normal tick the 90m auto gate",
+               'CI_RUN_BUDGET_AUTO_MIN_START_SECONDS' in wd
+               and 'CI_RUN_BUDGET_USER_MIN_START_SECONDS' in wd
+               and 'CI_RUN_BUDGET_LIMIT_SECONDS: ${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS || \'5400\' }}' in wd
+               and 'CI_RUN_BUDGET_AUTO_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_AUTO_MIN_START_SECONDS || \'5400\' }}' in wd
+               and 'CI_RUN_BUDGET_USER_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_USER_MIN_START_SECONDS || \'1800\' }}' in wd))
 checks.append(("self-test is registered in iterate.yml with a wall-clock cap",
                'timeout 300 bash .github/scripts/tg-start-wake.test.sh' in wf))
 for name, cond in checks:

@@ -80,16 +80,17 @@ env:
   SESSIONS_REPO: ${{ vars.SESSIONS_REPO }}
   SESSIONS_DIR: /home/runner/work/sessions
   TARGETS_DIR: /home/runner/work/targets
-  # R3946: gradual run-time budget recovers 1s per 10s of elapsed wall time
-  # (running or idle). Auto starts require >=1h remaining (3600s); user starts
-  # require >=30m (1800s) or reset the ledger to zero and get the full limit.
-  # Only actual OpenCode runtime is charged at finalize.
-  CI_RUN_BUDGET_LIMIT_SECONDS: ${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS || '3600' }}
+  # R3952: gradual run-time budget recovers 1s per 10s of elapsed wall time
+  # (running or idle). Automatic starts (schedule, watchdog, relay, auto
+  # recovery) need >=90m accumulated allowance; user starts (manual dispatch
+  # or Telegram /start) need >=30m. There is no reset bypass. Only actual
+  # OpenCode runtime is charged at finalize.
+  CI_RUN_BUDGET_LIMIT_SECONDS: ${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS || '5400' }}
   CI_RUN_BUDGET_RECOVERY_DIVISOR: ${{ vars.CI_RUN_BUDGET_RECOVERY_DIVISOR || '10' }}
   CI_RUN_BUDGET_TAIL_MARGIN_SECONDS: ${{ vars.CI_RUN_BUDGET_TAIL_MARGIN_SECONDS || '120' }}
-  CI_RUN_BUDGET_AUTO_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_AUTO_MIN_START_SECONDS || '3600' }}
+  CI_RUN_BUDGET_AUTO_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_AUTO_MIN_START_SECONDS || '5400' }}
   CI_RUN_BUDGET_USER_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_USER_MIN_START_SECONDS || '1800' }}
-  # R3946: schedule and internal dispatches (relay/recovery/watchdog) pass
+  # R3952: schedule and internal dispatches (relay/recovery/watchdog) pass
   # start_source=auto; manual UI dispatches and watchdog /start wake default
   # to user. Missing/unknown values fail closed to auto.
   CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.start_source != 'auto' && 'user' || 'auto' }}
@@ -162,11 +163,11 @@ jobs:
         run: |
           set -uo pipefail
           verdict="run=true"
-          # R3946: gate the round on the gradual-recovery run budget BEFORE the
+          # R3952: gate the round on the gradual-recovery run budget BEFORE the
           # stale-code guard can dispatch a replacement. Exhausted budget is a
           # normal wait (watchdog checks again every 10 min) and must not pause
-          # the loop. Auto starts require full 1h capacity; user starts pass
-          # mode=user and reset/shorten at reserve. Smoke bypasses the limit.
+          # the loop. Automatic starts need >=90m; user starts need >=30m.
+          # Smoke bypasses the limit.
           budget_blocked=false
           if [ "${SMOKE:-false}" != "true" ]; then
             if [ -f .github/scripts/run-budget.sh ]; then
@@ -554,11 +555,11 @@ jobs:
         run: timeout 300 bash .github/scripts/idle-session-check.test.sh
 
       - name: Self-test gradual-recovery run budget
-        # R3946: 10s->1s recovery, auto starts require the full 1h, user
-        # starts require 30m or reset to zero, and only actual OpenCode
-        # runtime is charged. Offline fake gh + ledger: reserve/finalize,
-        # crash-conservative pending interval, malformed/API fail-closed, and
-        # workflow/watchdog wiring that holds relay without pausing the loop.
+        # R3952: 10s->1s recovery, automatic starts need >=90m and user starts
+        # need >=30m with no reset bypass, and only actual OpenCode runtime is
+        # charged. Offline fake gh + ledger: reserve/finalize, crash-conservative
+        # pending interval, malformed/API fail-closed, and workflow/watchdog
+        # wiring that holds relay without pausing the loop.
         run: timeout 300 bash .github/scripts/run-budget.test.sh
 
       - name: Self-test Telegram /start wake
@@ -683,14 +684,13 @@ jobs:
 
       - name: Reserve run budget (gradual recovery)
         id: run_budget
-        # R3946: reserve a worst-case interval before the expensive restore/
+        # R3952: reserve a worst-case interval before the expensive restore/
         # select/engine phase so a killed runner cannot bypass the cap. Finalize
         # replaces it with the ACTUAL OpenCode runtime intervals (zero when
         # OpenCode never ran). Setup/teardown wall time is not charged.
-        # Mode auto requires >=1h remaining; mode user requires >=30m or resets
-        # the ledger to zero and grants the full limit. Unavailable here skips
-        # the round cleanly and lets failure_guard emit the budget stop card
-        # without pausing the loop.
+        # Automatic starts need >=90m; user starts need >=30m. There is no reset
+        # bypass. Unavailable here skips the round cleanly and lets failure_guard
+        # emit the budget stop card without pausing the loop.
         if: always() && github.event.inputs.smoke != 'true' && steps.lock.outputs.acquired == 'true'
         env:
           GH_TOKEN: ${{ secrets.CROSS_PAT }}
@@ -705,7 +705,7 @@ jobs:
           rc=$?
           printf '%s\n' "$out" | grep -v '^ledger=' || true
           field() { printf '%s\n' "$out" | sed -n "s/^$1=//p" | tail -1; }
-          avail=""; btoken=""; bstart=""; ballow=""; boffset=""; bnext=""; breset="false"; berror="false"
+          avail=""; btoken=""; bstart=""; ballow=""; boffset=""; bnext=""; berror="false"
           if [ "$rc" = "0" ]; then
             avail=$(field available)
             btoken=$(field token)
@@ -713,7 +713,6 @@ jobs:
             ballow=$(field allowance)
             boffset=$(field deadline_offset)
             bnext=$(field next_at)
-            breset=$(field reset)
           else
             avail="false"
             berror="true"
@@ -729,10 +728,9 @@ jobs:
             echo "allowance=$ballow"
             echo "deadline_offset=$boffset"
             echo "next_at=$bnext"
-            echo "reset=$breset"
             echo "error=$berror"
           } >> "$GITHUB_OUTPUT"
-          echo "reserved budget: mode=$mode available=$avail allowance=${ballow:-0}s start=${bstart:-?} deadline_offset=${boffset:-?} next_at=${bnext:-?} reset=$breset error=$berror"
+          echo "reserved budget: mode=$mode available=$avail allowance=${ballow:-0}s start=${bstart:-?} deadline_offset=${boffset:-?} next_at=${bnext:-?} error=$berror"
 
       - name: Mark previous round card as relayed
         # R2861（运营者：「ci结束时发ci结束提示，重启后改为
@@ -968,6 +966,12 @@ jobs:
         # the signal stopped at the wrapper and the live host kept the step
         # open until the server's 5-minute force-kill (2026-12-13: 4m55s).
         run: exec bash -e "$GITHUB_WORKSPACE/.github/scripts/run-opencode.sh"
+      - name: Mark OpenCode end
+        # R3952: immediate post-OpenCode boundary for budget settlement. Runs
+        # before upload/publish/notify so a killed attempt's fallback interval
+        # never charges non-OpenCode tail wall time.
+        if: always()
+        run: echo "OPENCODE_END_T0=$(date +%s)" >> "$GITHUB_ENV"
       # R3687（运营者：「判定是完全自动化的吗」）：step-gap 现场只写在
       # $RUNNER_TEMP，run 结束随机器销毁。2026-12-09 两波空档的 36 份采集
       # 就是这样全部丢失的（只剩收尾打印的 12 行索引）。这里上传脱敏副本；
@@ -1025,13 +1029,17 @@ jobs:
           # OPENCODE_START_T0 to report the non-opencode wall time at run end.
           post_t0=$(date +%s)
           echo "POST_OPENCODE_T0=$post_t0" >> "$GITHUB_ENV"
-          # R3946: finalize the reservation with the ACTUAL OpenCode runtime
+          # R3952: finalize the reservation with the ACTUAL OpenCode runtime
           # intervals before ANY branch below can exit early. run-opencode.sh
           # records one start:end line per local attempt; the active-start
-          # marker catches a step killed mid-attempt. Setup/teardown, skipped
-          # steps and rounds where OpenCode never launched charge zero (explicit
-          # empty intervals). Missing state fails closed. Unavailable budget
-          # holds the relay as a normal budget gate without touching streaks.
+          # marker catches a step killed mid-attempt and is closed at the
+          # immediate OPENCODE_END_T0 boundary (not post_t0 after upload/publish).
+          # Setup/teardown, skipped steps and rounds where OpenCode never
+          # launched charge zero (explicit empty intervals). Missing state fails
+          # closed. Unavailable budget holds the relay as a normal budget gate
+          # without touching streaks.
+          opencode_end_t0="${OPENCODE_END_T0:-}"
+          case "$opencode_end_t0" in ''|*[!0-9]*) opencode_end_t0="$post_t0" ;; esac
           budget_in="${R2651_BUDGET_AVAILABLE:-}"
           budget_token="${R2651_BUDGET_TOKEN:-}"
           budget_exhausted=false
@@ -1069,7 +1077,7 @@ jobs:
             if [ -f "$active_start_file" ]; then
               _s=$(tr -cd '0-9' < "$active_start_file" 2>/dev/null | head -c 12)
               if [ -n "$_s" ] && [ "$_s" != "$budget_last_start" ]; then
-                _e="$post_t0"
+                _e="$opencode_end_t0"
                 [ "$_e" -ge "$_s" ] || _e="$_s"
                 add_budget_interval "$_s" "$_e" || true
               fi
@@ -1182,8 +1190,9 @@ jobs:
           # R3911: budget_limit is only emitted when the budget gate actually
           # suppressed a relay that the round policy otherwise allowed. A real
           # pause (idle timeout / 3-failure / operator cancel) keeps ownership.
-          # R3946: finalize is called with mode=auto so post-round availability
-          # checks the automatic-start threshold (full 1h), not the user one.
+          # R3952: finalize uses the automatic >=90m threshold because the
+          # successor relay is an automatic start. User starts are only the
+          # preflight/reserve path (manual dispatch or Telegram /start).
           budget_limit=false
           budget_resume_at=""
           budget_error_flag=false
@@ -2155,7 +2164,7 @@ jobs:
               if [ -n "$budget_resume_at" ] && [ "$budget_resume_at" -gt 0 ] 2>/dev/null; then
                 resume_hint=$(TZ="${TG_TZ:-Asia/Shanghai}" date -d "@$budget_resume_at" '+%Y-%m-%d %H:%M %Z' 2>/dev/null || true)
               fi
-              reason="自动续跑需剩余运行预算恢复满 1 小时（每 10 秒恢复 1 秒）${resume_hint:+（预计 $resume_hint）}"
+              reason="自动续跑需剩余运行预算至少恢复 90 分钟（每 10 秒恢复 1 秒）${resume_hint:+（预计 $resume_hint）}"
             fi
           elif [ "$recovery_dispatched" = "true" ]; then
             # R2755: the clean recovery run is the successor; do NOT claim the

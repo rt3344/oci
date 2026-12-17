@@ -22,13 +22,14 @@ permissions:
 
 env:
   GH_TOKEN: ${{ secrets.CROSS_PAT }}
-  # R3946: same gradual-recovery run-budget policy as the iterate workflow.
-  # Auto starts (including normal watchdog dispatch) require the full 1h
-  # allowance; /start wake is a user start (30m threshold or reset to zero).
-  CI_RUN_BUDGET_LIMIT_SECONDS: ${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS || '3600' }}
+  # R3952: same gradual-recovery run-budget policy as the iterate workflow.
+  # Automatic starts (normal watchdog tick) need >=90m accumulated allowance;
+  # user starts (/start wake) need >=30m. There is no reset bypass and only
+  # actual OpenCode runtime is charged at finalize.
+  CI_RUN_BUDGET_LIMIT_SECONDS: ${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS || '5400' }}
   CI_RUN_BUDGET_RECOVERY_DIVISOR: ${{ vars.CI_RUN_BUDGET_RECOVERY_DIVISOR || '10' }}
   CI_RUN_BUDGET_TAIL_MARGIN_SECONDS: ${{ vars.CI_RUN_BUDGET_TAIL_MARGIN_SECONDS || '120' }}
-  CI_RUN_BUDGET_AUTO_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_AUTO_MIN_START_SECONDS || '3600' }}
+  CI_RUN_BUDGET_AUTO_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_AUTO_MIN_START_SECONDS || '5400' }}
   CI_RUN_BUDGET_USER_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_USER_MIN_START_SECONDS || '1800' }}
 
 jobs:
@@ -153,22 +154,21 @@ jobs:
             echo "::notice::iterate.yml is '$state'; treating it as an operator stop"
             exit 0
           fi
-          # R3946: a budget hold is NOT CI_LOOP_PAUSED — as gradual recovery
+          # R3952: a budget hold is NOT CI_LOOP_PAUSED — as gradual recovery
           # (1s per 10s of elapsed wall time) restores capacity, the next
-          # watchdog tick must auto-resume the loop. Normal auto dispatch needs
-          # the full 1h allowance; a /start wake is a user start (>=30m or the
-          # reserve step resets the ledger and grants the full limit). While
+          # watchdog tick must auto-resume the loop. Automatic ticks use
+          # --mode auto (>=90m); /start wake uses --mode user (>=30m). While
           # exhausted, skip dispatch instead of spawning a run that preflight
           # would immediately discard.
           if [ ! -f .github/scripts/run-budget.sh ]; then
             echo "::warning::run-budget.sh missing; skipping dispatch (fail-closed)"
             exit 0
           fi
-          budget_mode="auto"
           dispatch_src="auto"
+          budget_mode="auto"
           if [ "$wake" = "true" ]; then
-            budget_mode="user"
             dispatch_src="user"
+            budget_mode="user"
           fi
           if ! budget_out=$(bash .github/scripts/run-budget.sh check --mode "$budget_mode" --repo "$repo" 2>&1); then
             printf '%s\n' "$budget_out" | grep -v '^ledger=' || true

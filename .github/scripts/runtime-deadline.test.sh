@@ -39,6 +39,31 @@ grep -qF 'echo "OPENCODE_START_T0=$(date +%s)" >> "$GITHUB_ENV"' "$SCRIPT"
 ck "R2950: run-opencode 写引擎起点 OPENCODE_START_T0" $?
 grep -qF 'echo "POST_OPENCODE_T0=$post_t0" >> "$GITHUB_ENV"' "$WF"
 ck "R2950: 收尾段开头写 POST_OPENCODE_T0" $?
+grep -qF 'echo "OPENCODE_END_T0=$(date +%s)" >> "$GITHUB_ENV"' "$WF"
+ck "R3952: Run OpenCode 后立即写独立结束边界 OPENCODE_END_T0" $?
+grep -qF 'opencode_end_t0="${OPENCODE_END_T0:-}"' "$WF"
+grep -qF '_e="$opencode_end_t0"' "$WF"
+ck "R3952: 被杀 attempt 用 OPENCODE_END_T0 收尾，不把上传播报时间计入预算" $?
+if grep -qF '_e="$post_t0"' "$WF"; then
+  ck "R3952: 不再用 POST_OPENCODE_T0 收尾残留 OpenCode 区间" 1
+else
+  ck "R3952: 不再用 POST_OPENCODE_T0 收尾残留 OpenCode 区间" 0
+fi
+python3 - "$WF" <<'PY'
+import sys
+lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+def idx(token):
+    for i, line in enumerate(lines):
+        if token in line:
+            return i
+    raise SystemExit(f"missing: {token}")
+run_op = idx('- name: Run OpenCode')
+end_mark = idx('- name: Mark OpenCode end')
+upload = idx('- name: Upload step-gap captures')
+if not run_op < end_mark < upload:
+    raise SystemExit(f"bad boundary order: run_op={run_op} end={end_mark} upload={upload}")
+PY
+ck "R3952: OPENCODE_END_T0 步紧随 Run OpenCode 且早于上传/发布" $?
 python3 - "$WF" <<'PY'
 import sys
 lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
@@ -169,19 +194,19 @@ anchor_at() {
   )
 }
 ANCHOR_ENV="$(mktemp "${TMPDIR:-/tmp}/rtdl-env.XXXXXX")"
-ANCHORED=$(anchor_at "$FAKE_NOW" "$ANCHOR_ENV" 3866 "$((FAKE_NOW + 21600))")
-[ "$ANCHORED" -eq "$((FAKE_NOW + 3866))" ]
-ck "R3946: 满额 1h 预算偏移 3866s 从实际 OpenCode 启动锚定并缩短 6h deadline" $?
-[ "$(cat "$ANCHOR_ENV" 2>/dev/null)" = "RUN_OPENCODE_DEADLINE=$((FAKE_NOW + 3866))" ]
+ANCHORED=$(anchor_at "$FAKE_NOW" "$ANCHOR_ENV" 5866 "$((FAKE_NOW + 21600))")
+[ "$ANCHORED" -eq "$((FAKE_NOW + 5866))" ]
+ck "R3946: 满额 90m 预算偏移 5866s 从实际 OpenCode 启动锚定并缩短 6h deadline" $?
+[ "$(cat "$ANCHOR_ENV" 2>/dev/null)" = "RUN_OPENCODE_DEADLINE=$((FAKE_NOW + 5866))" ]
 ck "R3946: 锚定后的绝对 deadline 写入 GITHUB_ENV 供收尾/后继步骤读取" $?
 rm -f "$ANCHOR_ENV"
-KEEP_SHORTER=$(anchor_at "$FAKE_NOW" "" 3866 "$((FAKE_NOW + 2000))")
+KEEP_SHORTER=$(anchor_at "$FAKE_NOW" "" 5866 "$((FAKE_NOW + 2000))")
 [ "$KEEP_SHORTER" -eq "$((FAKE_NOW + 2000))" ]
 ck "R3946: 预算偏移不能延长更早的 6h/显式 deadline" $?
 NEVER_EXTEND=$(anchor_at "$FAKE_NOW" "" 40000 "$((FAKE_NOW + 21000))")
 [ "$NEVER_EXTEND" -eq "$((FAKE_NOW + 21000))" ]
 ck "R3946: 超大偏移不能越过 6h 硬上限" $?
-HOT_KEEP=$(anchor_at "$FAKE_NOW" "" 3866 "$((FAKE_NOW + 2000))" 1)
+HOT_KEEP=$(anchor_at "$FAKE_NOW" "" 5866 "$((FAKE_NOW + 2000))" 1)
 [ "$HOT_KEEP" -eq "$((FAKE_NOW + 2000))" ]
 ck "R3946: 热切换 exec 不重新锚定（attempt>0 跳过）" $?
 INVALID_OFFSET=$(anchor_at "$FAKE_NOW" "" "bad" "$((FAKE_NOW + 21600))")

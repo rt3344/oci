@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# R3946: offline regression for the gradual-recovery run-time budget.
+# R3952: offline regression for the gradual-recovery run-time budget.
 #
-# Operator policy (2026-12-17):
+# Operator policy (2026-12-18):
 #   * allowance recovers gradually at 1/R of elapsed wall time (default R=10,
 #     i.e. every 10 seconds restores 1 second, running or idle);
-#   * automatic starts require the full 1h allowance (remaining >= 3600);
-#   * user starts require at least 30 minutes (remaining >= 1800), otherwise
-#     the ledger is reset to zero and the round gets the full limit;
+#   * automatic starts need at least 90 minutes (remaining >= 5400);
+#   * user starts need at least 30 minutes (remaining >= 1800); below that the
+#     start is held until gradual recovery reaches the threshold, with no
+#     ledger reset or bypass;
 #   * only actual OpenCode runtime is charged (intervals recorded by
 #     run-opencode.sh); setup/teardown and skipped rounds charge zero.
 #
@@ -99,10 +100,10 @@ run_rb() {
     PATH="$TD/bin:$PATH" GITHUB_REPOSITORY="${TEST_REPO-owner/repo}" \
     GH_LOG="$TD/gh.log" GH_STATE_FILE="$TD/state" \
     GH_GET_FAIL="${GH_GET_FAIL:-0}" GH_SET_FAIL="${GH_SET_FAIL:-0}" \
-    CI_RUN_BUDGET_LIMIT_SECONDS="${LIMIT:-3600}" \
+    CI_RUN_BUDGET_LIMIT_SECONDS="${LIMIT:-5400}" \
     CI_RUN_BUDGET_RECOVERY_DIVISOR="${DIV:-10}" \
     CI_RUN_BUDGET_TAIL_MARGIN_SECONDS="${MARGIN:-120}" \
-    CI_RUN_BUDGET_AUTO_MIN_START_SECONDS="${AUTO_MIN:-3600}" \
+    CI_RUN_BUDGET_AUTO_MIN_START_SECONDS="${AUTO_MIN:-5400}" \
     CI_RUN_BUDGET_USER_MIN_START_SECONDS="${USER_MIN:-1800}" \
     CI_RUN_BUDGET_LEDGER_VAR="${VARNAME:-CI_RUN_BUDGET_LEDGER}" \
     bash "$B" "$@"
@@ -111,7 +112,7 @@ set_state() { printf '%s' "$1" > "$TD/state"; }
 state_now() { cat "$TD/state" 2>/dev/null || true; }
 reset_case() {
   rm -f "$TD/state"
-  LIMIT=3600; DIV=10; MARGIN=120; AUTO_MIN=3600; USER_MIN=1800
+  LIMIT=5400; DIV=10; MARGIN=120; AUTO_MIN=5400; USER_MIN=1800
   VARNAME=CI_RUN_BUDGET_LEDGER; GH_GET_FAIL=0; GH_SET_FAIL=0
 }
 
@@ -119,23 +120,21 @@ reset_case() {
 reset_case
 out=$(run_rb check --now 100000 2>&1); rc=$?
 eq "missing ledger variable is an empty ledger (check succeeds)" "$rc" "0"
-eq "empty ledger is available for auto (full 3600s)" "$(field "$out" available)" "true"
+eq "empty ledger is available for auto (full 5400s)" "$(field "$out" available)" "true"
 eq "empty ledger reports auto mode by default" "$(field "$out" start_mode)" "auto"
 eq "empty ledger reports zero used time" "$(field "$out" used)" "0"
-eq "empty ledger has full remaining allowance" "$(field "$out" remaining)" "3600"
-eq "empty ledger reports default limit 3600" "$(field "$out" limit)" "3600"
+eq "empty ledger has full remaining allowance" "$(field "$out" remaining)" "5400"
+eq "empty ledger reports default limit 5400" "$(field "$out" limit)" "5400"
 eq "empty ledger reports recovery divisor 10" "$(field "$out" recovery_divisor)" "10"
-eq "empty ledger reports auto threshold 3600" "$(field "$out" auto_min_start)" "3600"
+eq "empty ledger reports auto threshold 5400" "$(field "$out" auto_min_start)" "5400"
 eq "empty ledger reports user threshold 1800" "$(field "$out" user_min_start)" "1800"
 eq "empty ledger reports margin 120" "$(field "$out" margin)" "120"
-eq "empty ledger does not reset" "$(field "$out" reset)" "false"
 eq "empty ledger next_at is zero when available" "$(field "$out" next_at)" "0"
 eq "empty ledger is serialized as '-'" "$(field "$out" ledger)" "-"
 ck "check is read-only (never calls variable set)" "$(! grep -q 'variable set' "$TD/gh.log" && echo 0 || echo 1)"
 out=$(run_rb check --mode user --now 100000 2>&1)
 eq "check --mode user reports user mode" "$(field "$out" start_mode)" "user"
 eq "check --mode user is available with full allowance" "$(field "$out" available)" "true"
-eq "check --mode user does not reset with full allowance" "$(field "$out" reset)" "false"
 eq "check --mode user next_at is zero" "$(field "$out" next_at)" "0"
 
 # --- reserve: worst-case gross reservation, launch-relative deadline --------
@@ -146,40 +145,40 @@ eq "auto reserve reports available=true" "$(field "$out" available)" "true"
 eq "auto reserve reports start_mode=auto" "$(field "$out" start_mode)" "auto"
 eq "auto reserve returns the token" "$(field "$out" token)" "r1"
 eq "auto reserve starts at the requested epoch" "$(field "$out" start)" "100000"
-eq "auto reserve grants the full remaining allowance" "$(field "$out" allowance)" "3600"
-# (3600 - 120) * 10/9 = 3866.67 -> floor 3866s from the actual OpenCode launch.
-eq "deadline offset includes in-run recovery (10/9 scaling)" "$(field "$out" deadline_offset)" "3866"
-# floor(3600 * 10/9) = 4000s gross covers the worst case, not just the deadline.
-eq "pending reservation stores max gross duration 4000s" "$(field "$out" ledger)" "r1:100000:104000"
-eq "pending reservation blocks the full allowance" "$(field "$out" used)" "3600"
+eq "auto reserve grants the full remaining allowance" "$(field "$out" allowance)" "5400"
+# (5400 - 120) * 10/9 = 5866.67 -> floor 5866s from the actual OpenCode launch.
+eq "deadline offset includes in-run recovery (10/9 scaling)" "$(field "$out" deadline_offset)" "5866"
+# floor(5400 * 10/9) = 6000s gross covers the worst case, not just the deadline.
+eq "pending reservation stores max gross duration 6000s" "$(field "$out" ledger)" "r1:100000:106000"
+eq "pending reservation blocks the full allowance" "$(field "$out" used)" "5400"
 eq "pending reservation leaves zero remaining" "$(field "$out" remaining)" "0"
 ck "reserve calls gh variable set" "$(grep -q 'variable set CI_RUN_BUDGET_LEDGER' "$TD/gh.log" && echo 0 || echo 1)"
 
-# A killed runner never finalizes; the full 4000s worst-case reservation stays
+# A killed runner never finalizes; the full 6000s worst-case reservation stays
 # and capacity recovers gradually at 1/10 of elapsed wall time.
 out=$(run_rb check --now 100010 2>&1); rc=$?
 eq "check while reservation is pending succeeds" "$rc" "0"
-eq "pending interval still blocks full allowance" "$(field "$out" used)" "3600"
+eq "pending interval still blocks full allowance" "$(field "$out" used)" "5400"
 eq "pending interval blocks availability" "$(field "$out" available)" "false"
-# debtR=40000-(t-100000); availability needs debtR<=0 => t=140000.
-eq "pending reservation fully recovers at now+40000s" "$(field "$out" next_at)" "140000"
+# debtR=60000-(t-100000); availability needs debtR<=0 => t=160000.
+eq "pending reservation fully recovers at now+60000s" "$(field "$out" next_at)" "160000"
 ck "check does not rewrite the ledger" "$(! grep -q 'variable set' "$TD/gh.log" && echo 0 || echo 1)"
-out=$(run_rb check --now 139999 2>&1)
+out=$(run_rb check --now 159999 2>&1)
 eq "one second before full recovery auto is still unavailable" "$(field "$out" available)" "false"
-eq "one second before full recovery remaining is 3599s" "$(field "$out" remaining)" "3599"
-eq "one second before full recovery next_at is exact" "$(field "$out" next_at)" "140000"
-out=$(run_rb check --now 140000 2>&1)
+eq "one second before full recovery remaining is 5399s" "$(field "$out" remaining)" "5399"
+eq "one second before full recovery next_at is exact" "$(field "$out" next_at)" "160000"
+out=$(run_rb check --now 160000 2>&1)
 eq "at full recovery auto is available" "$(field "$out" available)" "true"
-eq "at full recovery remaining is 3600s" "$(field "$out" remaining)" "3600"
+eq "at full recovery remaining is 5400s" "$(field "$out" remaining)" "5400"
 
-out=$(run_rb reserve --now 139999 --token rbad 2>&1); rc=$?
+out=$(run_rb reserve --now 159999 --token rbad 2>&1); rc=$?
 eq "denied auto reserve exits 0 with a decision" "$rc" "0"
 eq "denied auto reserve reports available=false" "$(field "$out" available)" "false"
 eq "denied auto reserve has no token" "$(field "$out" token)" ""
 eq "denied auto reserve has no deadline offset" "$(field "$out" deadline_offset)" ""
-eq "denied auto reserve publishes next_at" "$(field "$out" next_at)" "140000"
+eq "denied auto reserve publishes next_at" "$(field "$out" next_at)" "160000"
 ck "denied auto reserve does not write the ledger" "$(! grep -q 'variable set' "$TD/gh.log" && echo 0 || echo 1)"
-eq "denied auto reserve preserves ledger state" "$(state_now)" "r1:100000:104000"
+eq "denied auto reserve preserves ledger state" "$(state_now)" "r1:100000:106000"
 
 # --- finalize: actual OpenCode runtime refunds the reservation ---------------
 reset_case
@@ -187,24 +186,23 @@ run_rb reserve --now 100000 --token a >/dev/null 2>&1
 out=$(run_rb finalize --now 100600 --token a --intervals "100000:100600" 2>&1); rc=$?
 eq "finalize with intervals succeeds" "$rc" "0"
 eq "finalize reports active_seconds=600" "$(field "$out" active_seconds)" "600"
-# 600s active costs 600 - 600/10 = 540s net; remaining 3060s.
+# 600s active costs 600 - 600/10 = 540s net; remaining 4860s.
 eq "finalize counts in-run recovery (600s active costs 540s)" "$(field "$out" used)" "540"
-eq "finalize remaining reflects gradual recovery" "$(field "$out" remaining)" "3060"
-eq "finalize uses auto threshold, so 3060s is not enough to relay" "$(field "$out" available)" "false"
-eq "finalize next_at waits for full 1h recovery" "$(field "$out" next_at)" "106000"
+eq "finalize remaining reflects gradual recovery" "$(field "$out" remaining)" "4860"
+eq "finalize uses auto threshold, so 4860s is not enough to relay" "$(field "$out" available)" "false"
+eq "finalize next_at waits for full 90m recovery" "$(field "$out" next_at)" "106000"
 eq "finalize shrinks the reservation to the actual interval" "$(field "$out" ledger)" "a:100000:100600"
 eq "finalize persists the settled ledger" "$(state_now)" "a:100000:100600"
 
 out=$(run_rb check --mode user --now 100600 2>&1)
-eq "check --mode user with 3060s remains available" "$(field "$out" available)" "true"
-eq "check --mode user with 3060s does not reset" "$(field "$out" reset)" "false"
+eq "check --mode user with 4860s remains available" "$(field "$out" available)" "true"
 eq "check --mode user reports next_at zero" "$(field "$out" next_at)" "0"
 
 # Idle wall time also recovers at 1/10: after 10 elapsed seconds, +1s balance.
 out=$(run_rb check --now 100610 2>&1)
-eq "10 idle seconds restore 1s of budget" "$(field "$out" remaining)" "3061"
+eq "10 idle seconds restore 1s of budget" "$(field "$out" remaining)" "4861"
 out=$(run_rb check --now 100609 2>&1)
-eq "9 idle seconds do not yet restore a whole second" "$(field "$out" remaining)" "3060"
+eq "9 idle seconds do not yet restore a whole second" "$(field "$out" remaining)" "4860"
 
 # --- zero-runtime round: skipped/failed OpenCode costs zero ------------------
 reset_case
@@ -213,7 +211,7 @@ out=$(run_rb finalize --now 100600 --token zero --intervals "" 2>&1); rc=$?
 eq "finalize with empty --intervals succeeds (zero-runtime round)" "$rc" "0"
 eq "empty intervals report active_seconds=0" "$(field "$out" active_seconds)" "0"
 eq "empty intervals charge zero allowance" "$(field "$out" used)" "0"
-eq "empty intervals restore the full remaining allowance" "$(field "$out" remaining)" "3600"
+eq "empty intervals restore the full remaining allowance" "$(field "$out" remaining)" "5400"
 eq "zero-runtime round is immediately available for auto retry/relay" "$(field "$out" available)" "true"
 eq "zero-runtime finalize emits empty ledger as '-'" "$(field "$out" ledger)" "-"
 eq "zero-runtime finalize persists '-'" "$(state_now)" "-"
@@ -230,14 +228,14 @@ eq "zero-interval finalize reports active_seconds=0" "$(field "$out" active_seco
 # --- deadline proof: running to the launch-relative deadline leaves 120s -----
 reset_case
 out=$(run_rb reserve --now 200000 --token full 2>&1)
-eq "full allowance launch-relative deadline offset is 3866s" "$(field "$out" deadline_offset)" "3866"
-eq "full allowance reservation ends at +4000s gross" "$(field "$out" ledger)" "full:200000:204000"
-out=$(run_rb finalize --now 203866 --token full --intervals "200000:203866" 2>&1)
-eq "finalize at deadline reports active_seconds=3866" "$(field "$out" active_seconds)" "3866"
+eq "full allowance launch-relative deadline offset is 5866s" "$(field "$out" deadline_offset)" "5866"
+eq "full allowance reservation ends at +6000s gross" "$(field "$out" ledger)" "full:200000:206000"
+out=$(run_rb finalize --now 205866 --token full --intervals "200000:205866" 2>&1)
+eq "finalize at deadline reports active_seconds=5866" "$(field "$out" active_seconds)" "5866"
 eq "running to the deadline leaves the 120s tail margin" "$(field "$out" remaining)" "120"
-eq "running to the deadline consumed allowance-margin net" "$(field "$out" used)" "3480"
-eq "deadline run stayed within the 3600s cap" "$(field "$out" available)" "false"
-eq "deadline run next_at waits for debt to reach zero" "$(field "$out" next_at)" "238660"
+eq "running to the deadline consumed allowance-margin net" "$(field "$out" used)" "5280"
+eq "deadline run stayed within the 5400s cap" "$(field "$out" available)" "false"
+eq "deadline run next_at waits for debt to reach zero" "$(field "$out" next_at)" "258660"
 
 # --- overrun is recorded, not hidden ----------------------------------------
 reset_case
@@ -250,54 +248,69 @@ eq "overrun blocks availability" "$(field "$out" available)" "false"
 # debtR at 110000 = 100000 - 10000 = 90000; recovers at 1 unit/s => 200000.
 eq "overrun next_at recovers gradually" "$(field "$out" next_at)" "200000"
 
-# --- automatic starts require the full 1h allowance --------------------------
+# --- automatic starts require the full 90m allowance -------------------------
 reset_case
 set_state 'x:100000:100100'
 out=$(run_rb check --now 100999 2>&1)
-eq "auto holds at 3599s remaining (one second short of full 1h)" "$(field "$out" available)" "false"
-eq "auto threshold reports exact remaining 3599" "$(field "$out" remaining)" "3599"
-eq "auto threshold publishes next_at when full 1h returns" "$(field "$out" next_at)" "101000"
+eq "auto holds at 5399s remaining (one second short of 90m)" "$(field "$out" available)" "false"
+eq "auto threshold reports exact remaining 5399" "$(field "$out" remaining)" "5399"
+eq "auto threshold publishes next_at when 90m returns" "$(field "$out" next_at)" "101000"
 out=$(run_rb check --now 101000 2>&1)
-eq "auto launches when remaining reaches exactly 3600" "$(field "$out" available)" "true"
-eq "auto at full remaining reports 3600" "$(field "$out" remaining)" "3600"
+eq "auto launches when remaining reaches exactly 5400" "$(field "$out" available)" "true"
+eq "auto at full remaining reports 5400" "$(field "$out" remaining)" "5400"
 ck "auto at full remaining reports available via check exit 0" "$([ "$(field "$out" available)" = "true" ] && echo 0 || echo 1)"
 before=$(state_now)
 out=$(run_rb reserve --now 100999 --token xr 2>&1)
-eq "auto reserve denied below full 1h" "$(field "$out" available)" "false"
+eq "auto reserve denied below full 90m" "$(field "$out" available)" "false"
 eq "auto reserve denial leaves ledger unchanged" "$(state_now)" "$before"
 out=$(run_rb reserve --now 101000 --token xr 2>&1)
-eq "auto reserve allowed at full 1h" "$(field "$out" available)" "true"
-eq "auto reserve at full 1h prunes decayed history and stores 4000s" "$(field "$out" ledger)" "xr:101000:105000"
+eq "auto reserve allowed at full 90m" "$(field "$out" available)" "true"
+eq "auto reserve at full 90m prunes decayed history and stores 6000s" "$(field "$out" ledger)" "xr:101000:107000"
 
-# --- user starts require >=30m, otherwise reset ledger to zero ---------------
+# --- user starts require >=30m, otherwise wait for gradual recovery ----------
 reset_case
 set_state 'u:100000:102000'
 out=$(run_rb check --mode user --now 101999 2>&1)
-eq "user check is always available below 30m" "$(field "$out" available)" "true"
-eq "user check below 30m sets reset=true" "$(field "$out" reset)" "true"
-eq "user check below 30m reports 1799s remaining" "$(field "$out" remaining)" "1799"
-eq "user check below 30m reports next_at=0" "$(field "$out" next_at)" "0"
+eq "user check with 3599s is available at 30m threshold" "$(field "$out" available)" "true"
+eq "user check below auto threshold reports 3599s remaining" "$(field "$out" remaining)" "3599"
+eq "user check below auto threshold reports next_at=0" "$(field "$out" next_at)" "0"
 out=$(run_rb check --mode user --now 102000 2>&1)
-eq "user check at exactly 1800s does not reset" "$(field "$out" reset)" "false"
-eq "user check at exactly 1800s reports 1800s remaining" "$(field "$out" remaining)" "1800"
-
-out=$(run_rb reserve --mode user --now 101999 --token ur 2>&1); rc=$?
-eq "user reserve below 30m succeeds with reset" "$rc" "0"
-eq "user reserve below 30m reports reset=true" "$(field "$out" reset)" "true"
-eq "user reset grants the full 3600s allowance" "$(field "$out" allowance)" "3600"
-eq "user reset restores full launch-relative deadline offset" "$(field "$out" deadline_offset)" "3866"
-eq "user reset clears old ledger and stores only the full reservation" "$(field "$out" ledger)" "ur:101999:105999"
-eq "user reset persists the cleared ledger" "$(state_now)" "ur:101999:105999"
-eq "user reset reports start_mode=user" "$(field "$out" start_mode)" "user"
+eq "user check at 3600s remaining is available" "$(field "$out" available)" "true"
+eq "user check at 3600s reports 3600s remaining" "$(field "$out" remaining)" "3600"
 
 reset_case
 set_state 'u:100000:102000'
-out=$(run_rb reserve --mode user --now 102000 --token u2 2>&1)
-eq "user reserve at exactly 30m does not reset" "$(field "$out" reset)" "false"
-eq "user reserve at exactly 30m keeps the remaining allowance" "$(field "$out" allowance)" "1800"
-eq "user reserve at exactly 30m uses matching deadline offset (1866s)" "$(field "$out" deadline_offset)" "1866"
-eq "user reserve at exactly 30m keeps prior interval plus 2000s gross reservation" \
-  "$(field "$out" ledger)" "u:100000:102000;u2:102000:104000"
+out=$(run_rb reserve --mode user --now 102000 --token u2 2>&1); rc=$?
+eq "user reserve at 3600s remaining succeeds" "$rc" "0"
+eq "user reserve keeps the remaining allowance" "$(field "$out" allowance)" "3600"
+eq "user reserve uses matching deadline offset (3866s)" "$(field "$out" deadline_offset)" "3866"
+eq "user reserve keeps prior interval plus 4000s gross reservation" \
+  "$(field "$out" ledger)" "u:100000:102000;u2:102000:106000"
+eq "user reserve reports start_mode=user" "$(field "$out" start_mode)" "user"
+
+# Below 30m user starts are held without any reset bypass.
+reset_case
+set_state 'u:100000:104000'
+out=$(run_rb check --mode user --now 100001 2>&1); rc=$?
+eq "user check below 30m succeeds with a decision" "$rc" "0"
+eq "user check below 30m reports available=false" "$(field "$out" available)" "false"
+eq "user check below 30m reports 1400s remaining" "$(field "$out" remaining)" "1400"
+eq "user check below 30m publishes recovery next_at" "$(field "$out" next_at)" "104000"
+ck "user check below 30m never rewrites the ledger" "$(! grep -q 'variable set' "$TD/gh.log" && echo 0 || echo 1)"
+out=$(run_rb reserve --mode user --now 100001 --token ur 2>&1); rc=$?
+eq "user reserve below 30m returns a decision" "$rc" "0"
+eq "user reserve below 30m is denied" "$(field "$out" available)" "false"
+eq "user reserve below 30m has no token" "$(field "$out" token)" ""
+eq "user reserve below 30m preserves ledger state" "$(state_now)" "u:100000:104000"
+out=$(run_rb check --mode user --now 103999 2>&1)
+eq "user check one second before recovery still held" "$(field "$out" available)" "false"
+eq "user check one second before recovery has 1799s" "$(field "$out" remaining)" "1799"
+out=$(run_rb reserve --mode user --now 104000 --token ur 2>&1); rc=$?
+eq "user reserve allowed at exactly 1800s" "$rc" "0"
+eq "user reserve at 30m grants 1800s allowance" "$(field "$out" allowance)" "1800"
+eq "user reserve at 30m uses matching deadline offset (1866s)" "$(field "$out" deadline_offset)" "1866"
+eq "user reserve at 30m keeps prior interval plus 2000s gross reservation" \
+  "$(field "$out" ledger)" "u:100000:104000;ur:104000:106000"
 
 # --- missing reservation / interval clamping --------------------------------
 reset_case
@@ -307,11 +320,11 @@ eq "missing reservation is recreated from measured intervals" "$(field "$out" le
 eq "missing reservation reports active_seconds=500" "$(field "$out" active_seconds)" "500"
 # 500s active charged at start; 1000s elapsed decay -> net 400s used.
 eq "recreated interval counts measured time with recovery" "$(field "$out" used)" "400"
-eq "recreated interval remaining accounts for idle decay" "$(field "$out" remaining)" "3200"
+eq "recreated interval remaining accounts for idle decay" "$(field "$out" remaining)" "5000"
 reset_case
 out=$(run_rb finalize --now 101000 --token ghost --intervals "100000:999999" 2>&1)
-eq "malicious/corrupt measured end is clamped to limit*div horizon" "$(field "$out" ledger)" "ghost:100000:136000"
-eq "clamped interval active_seconds matches the capped duration" "$(field "$out" active_seconds)" "36000"
+eq "malicious/corrupt measured end is clamped to limit*div horizon" "$(field "$out" ledger)" "ghost:100000:154000"
+eq "clamped interval active_seconds matches the capped duration" "$(field "$out" active_seconds)" "54000"
 
 # --- multiple intervals: charges sum, global gradual recovery ---------------
 reset_case
@@ -319,15 +332,15 @@ set_state 'a:100000:101800;b:102000:103800'
 out=$(run_rb check --now 103800 2>&1)
 # 3600 active - 3800/10=380 recovery = 3220s used.
 eq "two intervals recover during and between runs" "$(field "$out" used)" "3220"
-eq "two intervals leave 380s remaining" "$(field "$out" remaining)" "380"
+eq "two intervals leave 2180s remaining" "$(field "$out" remaining)" "2180"
 eq "two intervals block auto launch" "$(field "$out" available)" "false"
 eq "multi-interval next_at uses gradual recovery" "$(field "$out" next_at)" "136000"
 out=$(run_rb check --now 135999 2>&1)
 eq "multi-interval one second before next_at held" "$(field "$out" available)" "false"
-eq "multi-interval one second before next_at has 3599s" "$(field "$out" remaining)" "3599"
+eq "multi-interval one second before next_at has 5399s" "$(field "$out" remaining)" "5399"
 out=$(run_rb check --now 136000 2>&1)
 eq "multi-interval capacity returns at next_at" "$(field "$out" available)" "true"
-eq "multi-interval remaining at next_at is 3600s" "$(field "$out" remaining)" "3600"
+eq "multi-interval remaining at next_at is 5400s" "$(field "$out" remaining)" "5400"
 
 # old intervals whose debt fully decayed before the next event are dropped.
 reset_case
@@ -335,7 +348,7 @@ set_state 'old:1:100;keep:60000:61000'
 out=$(run_rb check --now 62000 2>&1)
 eq "fully decayed intervals are dropped from the ledger" "$(field "$out" ledger)" "keep:60000:61000"
 eq "pruning leaves only still-live usage" "$(field "$out" used)" "800"
-eq "pruned ledger remaining is 2800s" "$(field "$out" remaining)" "2800"
+eq "pruned ledger remaining is 4600s" "$(field "$out" remaining)" "4600"
 
 # --- multiple measured OpenCode intervals (hot-switch attempts) --------------
 reset_case
@@ -375,25 +388,26 @@ eq "custom auto threshold 800 holds at 700s remaining" "$(field "$out" available
 eq "custom auto threshold next_at recovers to 800s (997s later)" "$(field "$out" next_at)" "101330"
 out=$(run_rb check --mode user --now 100333 2>&1)
 eq "custom user threshold 500 accepts 700s remaining" "$(field "$out" available)" "true"
-eq "custom user threshold 500 does not reset at 700s" "$(field "$out" reset)" "false"
+eq "custom user threshold 500 reports next_at zero" "$(field "$out" next_at)" "0"
 reset_case
 LIMIT=1000 DIV=10 MARGIN=100 AUTO_MIN=800 USER_MIN=500
 set_state 'x:100000:100557'
 # duration 557s -> net 501s used at end -> remaining 498s (<500).
 out=$(run_rb check --mode user --now 100557 2>&1)
-eq "custom user threshold 500 resets at 498s remaining" "$(field "$out" reset)" "true"
-eq "custom user threshold 500 still reports available" "$(field "$out" available)" "true"
+eq "custom user threshold 500 holds at 498s remaining" "$(field "$out" available)" "false"
+eq "custom user threshold 500 has 498s remaining" "$(field "$out" remaining)" "498"
+eq "custom user threshold 500 recovers to 500s in 13s" "$(field "$out" next_at)" "100570"
 
 # --- malformed config falls back to defaults --------------------------------
 reset_case
 LIMIT=abc DIV=xyz MARGIN=oops AUTO_MIN=bad USER_MIN=bad
 out=$(run_rb reserve --now 400000 --token d 2>&1)
-eq "non-numeric limit falls back to 3600s" "$(field "$out" allowance)" "3600"
+eq "non-numeric limit falls back to 5400s" "$(field "$out" allowance)" "5400"
 eq "non-numeric recovery divisor falls back to 10" "$(field "$out" recovery_divisor)" "10"
 eq "non-numeric margin falls back to 120s" "$(field "$out" margin)" "120"
-eq "non-numeric auto threshold falls back to 3600s" "$(field "$out" auto_min_start)" "3600"
+eq "non-numeric auto threshold falls back to 5400s" "$(field "$out" auto_min_start)" "5400"
 eq "non-numeric user threshold falls back to 1800s" "$(field "$out" user_min_start)" "1800"
-eq "fallback config produces the default 4000s reservation" "$(field "$out" ledger)" "d:400000:404000"
+eq "fallback config produces the default 6000s reservation" "$(field "$out" ledger)" "d:400000:406000"
 reset_case
 DIV=1
 out=$(run_rb check --now 400000 2>&1)
@@ -455,17 +469,18 @@ out=$(run_rb finalize --now 100000 --token t --start bad --end 100 2>&1); rc=$?
 ck "finalize rejects non-numeric legacy start" "$([ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'error=invalid_arguments' && echo 0 || echo 1)"
 reset_case
 out=$(run_rb reserve --now 100000 --current 103796 --token late 2>&1); rc=$?
-ck "removed --current option is rejected" "$([ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'unknown argument' && echo 0 || echo 1)"
+ck "--current remains accepted as a compatibility no-op" "$([ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'available=true' && echo 0 || echo 1)"
+eq "--current does not change the launch-relative reservation" "$(field "$out" ledger)" "late:100000:106000"
 reset_case
 out=$(run_rb bogus 2>&1); rc=$?
 ck "unknown command exits usage error" "$([ "$rc" -ne 0 ] && echo 0 || echo 1)"
 
 # --- workflow wiring: env defaults, sources and gates -----------------------
-ck "iterate.yml defines the five budget knobs with defaults 3600/10/120/3600/1800" \
-  "$(grep -qF "CI_RUN_BUDGET_LIMIT_SECONDS: \${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS || '3600' }}" "$WF" \
+ck "iterate.yml defines the five budget knobs with defaults 5400/10/120/5400/1800" \
+  "$(grep -qF "CI_RUN_BUDGET_LIMIT_SECONDS: \${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS || '5400' }}" "$WF" \
     && grep -qF "CI_RUN_BUDGET_RECOVERY_DIVISOR: \${{ vars.CI_RUN_BUDGET_RECOVERY_DIVISOR || '10' }}" "$WF" \
     && grep -qF "CI_RUN_BUDGET_TAIL_MARGIN_SECONDS: \${{ vars.CI_RUN_BUDGET_TAIL_MARGIN_SECONDS || '120' }}" "$WF" \
-    && grep -qF "CI_RUN_BUDGET_AUTO_MIN_START_SECONDS: \${{ vars.CI_RUN_BUDGET_AUTO_MIN_START_SECONDS || '3600' }}" "$WF" \
+    && grep -qF "CI_RUN_BUDGET_AUTO_MIN_START_SECONDS: \${{ vars.CI_RUN_BUDGET_AUTO_MIN_START_SECONDS || '5400' }}" "$WF" \
     && grep -qF "CI_RUN_BUDGET_USER_MIN_START_SECONDS: \${{ vars.CI_RUN_BUDGET_USER_MIN_START_SECONDS || '1800' }}" "$WF" \
     && echo 0 || echo 1)"
 ck "no old MIN_START/WINDOW/EARLY_START knob remains in workflows/helper" \
@@ -515,10 +530,11 @@ checks.append(('reserve passes launch-relative now and mode',
                'reserve \\' in res and '--now "$now" --mode "$mode"' in res))
 checks.append(('reserve no longer uses job_start or --current runway rejection',
                'job_start=' not in res and '--current' not in res))
-checks.append(('reserve emits token/start/allowance/deadline_offset/next_at/reset/error outputs',
+checks.append(('reserve emits token/start/allowance/deadline_offset/next_at/error outputs',
                all(('echo "%s=' % k) in res for k in
                    ('available', 'token', 'start', 'allowance', 'deadline_offset',
-                    'next_at', 'reset', 'error'))))
+                    'next_at', 'error'))
+               and 'echo "reset=' not in res))
 checks.append(('reserve does not emit old absolute deadline output',
                not re.search(r'echo "deadline=', res) and 'outputs.deadline }}' not in wf))
 checks.append(('Resume loop on manual dispatch still requires operator/user source',
@@ -577,7 +593,7 @@ checks.append(('recovery dispatch is blocked when budget is exhausted',
                'if [ "$budget_exhausted" = "true" ]; then' in fg
                and 'not dispatching clean recovery' in fg))
 checks.append(('stop card has updated recovery reason and titles',
-               '自动续跑需剩余运行预算恢复满 1 小时（每 10 秒恢复 1 秒）' in wf
+               '自动续跑需剩余运行预算至少恢复 90 分钟（每 10 秒恢复 1 秒）' in wf
                and '⏳ 等待运行预算恢复' in wf
                and '⚠ CI 运行预算暂不可用' in wf))
 checks.append(('old stop card budget wording is gone',
@@ -597,10 +613,10 @@ checks.append(('both iterate auto-dispatch calls carry start_source=auto',
 # Watchdog wiring and env defaults.
 checks.append(('watchdog configures the five budget knobs with new defaults',
                all(x in wd for x in (
-                   "CI_RUN_BUDGET_LIMIT_SECONDS: ${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS || '3600' }}",
+                   "CI_RUN_BUDGET_LIMIT_SECONDS: ${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS || '5400' }}",
                    "CI_RUN_BUDGET_RECOVERY_DIVISOR: ${{ vars.CI_RUN_BUDGET_RECOVERY_DIVISOR || '10' }}",
                    "CI_RUN_BUDGET_TAIL_MARGIN_SECONDS: ${{ vars.CI_RUN_BUDGET_TAIL_MARGIN_SECONDS || '120' }}",
-                   "CI_RUN_BUDGET_AUTO_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_AUTO_MIN_START_SECONDS || '3600' }}",
+                   "CI_RUN_BUDGET_AUTO_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_AUTO_MIN_START_SECONDS || '5400' }}",
                    "CI_RUN_BUDGET_USER_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_USER_MIN_START_SECONDS || '1800' }}"))))
 checks.append(('watchdog checks out the budget helper from main',
                'uses: actions/checkout@v4' in wd and 'ref: main' in wd))
@@ -616,7 +632,7 @@ checks.append(('watchdog dispatch carries selected start_source (auto vs user wa
 checks.append(('watchdog skips dispatch while budget exhausted',
                'run budget has no capacity yet for mode=$budget_mode' in wd
                and 'watchdog will retry' in wd))
-tail = wd[wd.index('# R3946: a budget hold'):]
+tail = wd[wd.index('# R3952: a budget hold'):]
 checks.append(('watchdog budget branch never sets CI_LOOP_PAUSED',
                'CI_LOOP_PAUSED --body true' not in tail))
 

@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# R3946: gradual-recovery run-time budget for the CI loop.
+# R3952: gradual-recovery run-time budget for the CI loop.
 #
-# Operator policy (2026-12-17):
+# Operator policy (2026-12-18):
 #   * Budget recovers gradually at 1/R of elapsed wall time (default R=10):
 #     every 10 seconds of wall clock restores 1 second of allowance, both
 #     while a round is running and while it is idle.
-#   * Automatic starts (schedule, watchdog, relay, auto recovery) require a
-#     full 1h allowance: remaining >= CI_RUN_BUDGET_AUTO_MIN_START_SECONDS
-#     (default 3600).
-#   * User starts (manual dispatch or Telegram /start) require at least 30
-#     minutes: remaining >= CI_RUN_BUDGET_USER_MIN_START_SECONDS (default
-#     1800). If less remains, the ledger is reset to zero (used=0) and the
-#     round starts with the full limit so the user always gets a real round.
-#   * Only actual OpenCode active runtime is charged. The reserve gate writes
-#     a conservative worst-case reservation so a crashed runner cannot bypass
+#   * Automatic starts (schedule, watchdog, relay, auto recovery) need at
+#     least 90m of accumulated allowance: remaining >=
+#     CI_RUN_BUDGET_AUTO_MIN_START_SECONDS (default 5400).
+#   * User starts (manual dispatch or Telegram /start) need at least 30m:
+#     remaining >= CI_RUN_BUDGET_USER_MIN_START_SECONDS (default 1800).
+#     There is no reset/bypass: a held start waits for gradual recovery.
+#   * ONLY the Run OpenCode step is charged. The reserve gate writes a
+#     conservative worst-case reservation so a crashed runner cannot bypass
 #     the cap; finalize replaces it with the measured OpenCode intervals (zero
-#     intervals when OpenCode never ran). Setup/teardown wall time is free.
+#     intervals when OpenCode was skipped or never launched). Restore/select,
+#     self-tests, upload/publish, snapshot, relay and notify steps are free.
 #
 # State format: `token:start_epoch:end_epoch;...` in CI_RUN_BUDGET_LEDGER.
 # Each interval charges its full duration at its start (conservative); the
@@ -25,28 +25,29 @@
 # the ledger and recovers only gradually.
 #
 # The budget deadline handed to OpenCode is an offset from the ACTUAL OpenCode
-# launch time: floor((allowance - margin) * R / (R - 1)). Job setup before
-# OpenCode starts is not charged and does not shrink the round deadline.
+# launch time: floor((allowance - margin) * R / (R - 1)). Setup/teardown wall
+# time is not charged and does not shrink the round deadline.
 #
 # Usage:
 #   run-budget.sh check    [--repo owner/repo] [--now epoch] [--mode auto|user]
-#   run-budget.sh reserve  [--repo owner/repo] [--now epoch] [--mode auto|user] [--token id]
+#   run-budget.sh reserve  [--repo owner/repo] [--now epoch] [--mode auto|user] [--current epoch] [--token id]
 #   run-budget.sh finalize [--repo owner/repo] [--now epoch] [--mode auto|user] --token id
 #                          [--start epoch --end epoch | --intervals "s:e;s:e;..."]
 #
 # --mode defaults to auto (the stricter gate); user starts must pass --mode user.
-# Output is key=value on stdout; exits 0 on a decision, non-zero when the
-# ledger cannot be read/validated/written (callers fail closed).
+# --current is accepted as a compatibility no-op. Output is key=value on
+# stdout; exits 0 on a decision, non-zero when the ledger cannot be
+# read/validated/written (callers fail closed).
 set -uo pipefail
 
 CMD="${1:-}"
 [ $# -gt 0 ] && shift
 
 VAR="${CI_RUN_BUDGET_LEDGER_VAR:-CI_RUN_BUDGET_LEDGER}"
-LIMIT="${CI_RUN_BUDGET_LIMIT_SECONDS:-3600}"
+LIMIT="${CI_RUN_BUDGET_LIMIT_SECONDS:-5400}"
 RECOVERY_DIVISOR="${CI_RUN_BUDGET_RECOVERY_DIVISOR:-10}"
 MARGIN="${CI_RUN_BUDGET_TAIL_MARGIN_SECONDS:-120}"
-AUTO_MIN="${CI_RUN_BUDGET_AUTO_MIN_START_SECONDS:-3600}"
+AUTO_MIN="${CI_RUN_BUDGET_AUTO_MIN_START_SECONDS:-5400}"
 USER_MIN="${CI_RUN_BUDGET_USER_MIN_START_SECONDS:-1800}"
 REPO="${GITHUB_REPOSITORY:-}"
 NOW_ARG="${CI_RUN_BUDGET_NOW:-}"
@@ -56,6 +57,7 @@ END_ARG=""
 INTV_ARG=""
 INTV_GIVEN=0
 GATE="${CI_RUN_BUDGET_MODE:-auto}"
+CUR_ARG=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -66,6 +68,7 @@ while [ $# -gt 0 ]; do
     --intervals) INTV_ARG="${2:-}"; INTV_GIVEN=1; shift 2 ;;
     --now)   NOW_ARG="${2:-}"; shift 2 ;;
     --mode)  GATE="${2:-}"; shift 2 ;;
+    --current) CUR_ARG="${2:-}"; shift 2 ;;
     *)
       echo "run-budget: unknown argument: $1" >&2
       exit 64
@@ -87,22 +90,29 @@ case "$GATE" in
     exit 64
     ;;
 esac
+case "$CUR_ARG" in
+  ''|*[!0-9]*) ;;
+  *)
+    # Kept only so older callers passing --current still work; the deadline
+    # is anchored at the actual OpenCode launch, not at reserve time.
+    ;;
+esac
 
-case "$LIMIT" in ''|*[!0-9]*) LIMIT=3600 ;; esac
-[ "$LIMIT" -gt 0 ] 2>/dev/null || LIMIT=3600
+case "$LIMIT" in ''|*[!0-9]*) LIMIT=5400 ;; esac
+[ "$LIMIT" -gt 0 ] 2>/dev/null || LIMIT=5400
 case "$RECOVERY_DIVISOR" in ''|*[!0-9]*) RECOVERY_DIVISOR=10 ;; esac
 if [ "$RECOVERY_DIVISOR" -lt 2 ] 2>/dev/null; then RECOVERY_DIVISOR=10; fi
 case "$MARGIN" in ''|*[!0-9]*) MARGIN=120 ;; esac
 # A tail margin >= the limit could never launch; clamp to limit-1 (0 when
 # limit=1) so custom test/operator values still have a well-defined decision.
 if [ "$MARGIN" -ge "$LIMIT" ]; then MARGIN=$((LIMIT - 1)); fi
-case "$AUTO_MIN" in ''|*[!0-9]*) AUTO_MIN=3600 ;; esac
+case "$AUTO_MIN" in ''|*[!0-9]*) AUTO_MIN=5400 ;; esac
 case "$USER_MIN" in ''|*[!0-9]*) USER_MIN=1800 ;; esac
-# A launch always needs allowance > margin (else zero runway). Keep the auto
-# threshold above that floor and never above the cap; the user reset threshold
-# cannot exceed the cap.
+# A launch always needs allowance > margin (else zero runway). Keep both
+# thresholds above that floor and never above the cap.
 _floor=$((MARGIN + 1))
 if [ "$AUTO_MIN" -lt "$_floor" ]; then AUTO_MIN="$_floor"; fi
+if [ "$USER_MIN" -lt "$_floor" ]; then USER_MIN="$_floor"; fi
 if [ "$AUTO_MIN" -gt "$LIMIT" ]; then AUTO_MIN="$LIMIT"; fi
 if [ "$USER_MIN" -gt "$LIMIT" ]; then USER_MIN="$LIMIT"; fi
 
@@ -152,12 +162,12 @@ RAW="$(printf '%s' "$RAW" | tr -d '\r\n' | sed 's/^[[:space:]]*//; s/[[:space:]]
 AWK_OUT="$(
   printf '%s' "$RAW" | awk \
     -v mode="$CMD" \
-    -v gate="$GATE" \
     -v raw="$RAW" \
     -v now="$NOW" \
     -v limit="$LIMIT" \
     -v div="$RECOVERY_DIVISOR" \
     -v margin="$MARGIN" \
+    -v gate="$GATE" \
     -v auto_min="$AUTO_MIN" \
     -v user_min="$USER_MIN" \
     -v tok_arg="$TOKEN" \
@@ -221,7 +231,7 @@ AWK_OUT="$(
     return lo
   }
   # Index of the first entry still affecting debt at now; earlier entries
-  # decayed to zero before later charges and can be dropped safely.
+  # decayed to zero before later charges can be dropped safely.
   function live_start(    i, gap, d, last, any, keep) {
     d = 0; any = 0; last = 0; keep = 1
     for (i = 1; i <= n; i++) {
@@ -281,30 +291,17 @@ AWK_OUT="$(
     allowance = 0
     start_out = 0
     deadline_offset = 0
-    reset_flag = 0
     active_seconds = 0
+    avail_target = (gate == "auto" ? auto_min : user_min)
 
     if (mode == "reserve") {
       rem = remaining_at(now)
-      if (gate == "user") {
-        # User start: always allowed; if less than 30m remains (or the
-        # allowance could not cover the tail margin), reset the ledger to
-        # zero so this round gets the full limit.
-        if (rem < user_min || rem <= margin) {
-          n = 0
-          reset_flag = 1
-          rem = limit
-        }
+      if (rem >= avail_target) {
         avail = 1
         allowance = rem
       } else {
-        if (rem >= auto_min) {
-          avail = 1
-          allowance = rem
-        } else {
-          avail = 0
-          next_at = calc_next_at(auto_min)
-        }
+        avail = 0
+        next_at = calc_next_at(avail_target)
       }
       if (avail) {
         start_out = now
@@ -329,8 +326,12 @@ AWK_OUT="$(
         print "error=invalid_arguments"
         exit 64
       }
-      # Parse actual OpenCode active intervals. `--intervals ""` explicitly
-      # means zero intervals (OpenCode never ran -> zero charge).
+      res_start = -1
+      for (i = 1; i <= n; i++) {
+        if (tk[i] == tok_arg) { res_start = st[i]; break }
+      }
+      # Parse measured Run OpenCode intervals. `--intervals ""` explicitly
+      # means zero intervals (skipped OpenCode -> zero charge).
       ni = 0
       bad_int = 0
       if (intv_given) {
@@ -342,10 +343,14 @@ AWK_OUT="$(
             s2 = f2[1] + 0
             e2 = f2[2] + 0
             if (e2 < s2) { bad_int = 1; continue }
-            # Corrupt/giant spans must not occupy budget forever; cap at the
-            # full recovery horizon of one limit (limit*div seconds).
+            # Never charge before the reservation; clamp clock skew/corrupt
+            # starts and cap giant spans at one full recovery horizon.
+            if (res_start >= 0 && s2 < res_start) s2 = res_start
             if (e2 > s2 + limit * div) e2 = s2 + limit * div
-            if (e2 > s2) { ni++; ivs[ni] = s2; ive[ni] = e2 }
+            if (e2 > s2) {
+              ni++; ivs[ni] = s2; ive[ni] = e2
+              active_seconds += e2 - s2
+            }
           }
         }
       } else {
@@ -357,17 +362,21 @@ AWK_OUT="$(
         s2 = st_arg + 0
         e2 = end_arg + 0
         if (e2 < s2) e2 = s2
+        if (res_start >= 0 && s2 < res_start) s2 = res_start
+        if (e2 < s2) e2 = s2
         if (e2 > s2 + limit * div) e2 = s2 + limit * div
-        if (e2 > s2) { ni = 1; ivs[1] = s2; ive[1] = e2 }
+        if (e2 > s2) {
+          ni = 1; ivs[1] = s2; ive[1] = e2
+          active_seconds = e2 - s2
+        }
       }
       if (bad_int) {
         print "error=invalid_arguments"
         exit 64
       }
-      for (j = 1; j <= ni; j++) active_seconds += ive[j] - ivs[j]
 
       # Replace the reservation token (and any previously derived intervals)
-      # with the measured interval(s).
+      # with the measured OpenCode interval(s).
       keep = 0
       for (i = 1; i <= n; i++) {
         if (tk[i] == tok_arg || index(tk[i], tok_arg ".") == 1) continue
@@ -385,27 +394,20 @@ AWK_OUT="$(
       sort_entries()
       rem = remaining_at(now)
       used = limit - rem
-      if (gate == "user") {
-        avail = 1
-        next_at = 0
-      } else if (rem >= auto_min) {
+      if (rem >= avail_target) {
         avail = 1
       } else {
         avail = 0
-        next_at = calc_next_at(auto_min)
+        next_at = calc_next_at(avail_target)
       }
     } else {
       rem = remaining_at(now)
       used = limit - rem
-      if (gate == "user") {
-        if (rem < user_min || rem <= margin) reset_flag = 1
-        avail = 1
-        next_at = 0
-      } else if (rem >= auto_min) {
+      if (rem >= avail_target) {
         avail = 1
       } else {
         avail = 0
-        next_at = calc_next_at(auto_min)
+        next_at = calc_next_at(avail_target)
       }
     }
 
@@ -417,7 +419,6 @@ AWK_OUT="$(
     }
     if (out == "") out = "-"
 
-    print "start_mode=" gate
     print "available=" (avail ? "true" : "false")
     print "used=" used
     print "remaining=" rem
@@ -425,9 +426,10 @@ AWK_OUT="$(
     print "limit=" limit
     print "recovery_divisor=" div
     print "margin=" margin
+    print "start_mode=" gate
     print "auto_min_start=" auto_min
     print "user_min_start=" user_min
-    print "reset=" (reset_flag ? "true" : "false")
+    print "min_start=" avail_target
     if (mode == "reserve" && avail) {
       print "token=" tok_arg
       print "start=" start_out
