@@ -481,14 +481,19 @@ ro = open(sys.argv[3], encoding='utf-8').read()
 sg = open(sys.argv[4], encoding='utf-8').read()
 checks = []
 
+ss = wf[wf.index('start_source:'):wf.index('concurrency:')]
 checks.append(('iterate declares start_source choice input (user/auto, default user)',
                'start_source:' in wf
-               and 'type: choice' in wf[wf.index('start_source:'):wf.index('schedule:')]
-               and '          - user' in wf[wf.index('start_source:'):wf.index('schedule:')]
-               and '          - auto' in wf[wf.index('start_source:'):wf.index('schedule:')]
-               and 'default: user' in wf[wf.index('start_source:'):wf.index('schedule:')]))
+               and 'type: choice' in ss
+               and '          - user' in ss
+               and '          - auto' in ss
+               and 'default: user' in ss))
 checks.append(('iterate derives start mode from event + start_source, failing closed to auto',
                "CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.start_source != 'auto' && 'user' || 'auto' }}" in wf))
+checks.append(('R3958: iterate has no schedule trigger (manual dispatch only)',
+               '\n  schedule:' not in wf and 'cron:' not in wf))
+checks.append(('R3958: watchdog has no schedule trigger (manual dispatch only)',
+               '\n  schedule:' not in wd and 'cron:' not in wd))
 
 pre = wf[wf.index('- name: Stale commit check'):wf.index('\n  iterate:\n')]
 checks.append(('preflight checks budget before stale-run-guard',

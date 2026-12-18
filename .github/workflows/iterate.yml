@@ -53,15 +53,13 @@ on:
         required: false
         default: ""
       start_source:
-        description: "Run-budget start source: user (manual dispatch / Telegram /start) or auto (schedule / relay / recovery / watchdog)"
+        description: "Run-budget start source: user (manual dispatch / Telegram /start) or auto (relay / recovery / watchdog)"
         type: choice
         options:
           - user
           - auto
         required: false
         default: user
-  schedule:
-    - cron: "0 */6 * * *"
 
 concurrency:
   # R2513: `inputs.smoke` is a BOOLEAN in the `inputs` context (type: boolean).
@@ -89,9 +87,10 @@ env:
   CI_RUN_BUDGET_TAIL_MARGIN_SECONDS: ${{ vars.CI_RUN_BUDGET_TAIL_MARGIN_SECONDS || '120' }}
   CI_RUN_BUDGET_AUTO_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_AUTO_MIN_START_SECONDS || '3600' }}
   CI_RUN_BUDGET_USER_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_USER_MIN_START_SECONDS || '1800' }}
-  # R3946: schedule and internal dispatches (relay/recovery/watchdog) pass
+  # R3946/R3958: internal dispatches (relay/recovery/watchdog) pass
   # start_source=auto; manual UI dispatches and watchdog /start wake default
-  # to user. Missing/unknown values fail closed to auto.
+  # to user. Missing/unknown values fail closed to auto. The 6h schedule trigger
+  # was removed on 2026-12-18 (operator: scheduled CI tasks are not useful).
   CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.start_source != 'auto' && 'user' || 'auto' }}
   # R3186: restore prefers the release package when it is at least as fresh as
   # the env-sync branch (R2904).  Carrying the release env for up to 12h made
@@ -292,7 +291,7 @@ jobs:
             # R2579: relay/watchdog pin ref=main, so a run that got here was
             # explicitly dispatched from main and is authoritative. Self-heal a
             # hijacked default branch instead of only failing: otherwise the
-            # next schedule/relay would keep inheriting the stale branch.
+            # next relay would keep inheriting the stale branch.
             repo="${{ github.repository }}"
             echo "::warning::repository default branch is '$DEFAULT_BRANCH', not main; repairing to main (this run is pinned to ref=main)"
             if gh api -X PATCH "repos/$repo" -f default_branch=main >/dev/null 2>&1; then
@@ -752,7 +751,7 @@ jobs:
       - name: Resume loop on manual dispatch
         # R2513: a manual dispatch is an explicit "restart" signal. Previous
         # cancellation set CI_LOOP_PAUSED=true; without clearing it here Relay
-        # stays blocked and every schedule tick is skipped. smoke must NOT
+        # stays blocked and every automatic tick is skipped. smoke must NOT
         # touch production variables.
         # R3946: only operator/user starts (manual dispatch or watchdog /start
         # wake) clear the pause; automatic dispatches (start_source=auto) and
