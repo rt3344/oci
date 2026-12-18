@@ -7,10 +7,15 @@ name: iterate-watchdog
 # was itself cancelled/starved during the same window. This watchdog is deliberately
 # outside the iterate concurrency group: every 10 minutes it looks at iterate's
 # status and dispatches one run only when nothing is running or queued.
-# R3958 (2026-12-18): operator asked to cancel the useless CI scheduled tasks.
-# The every-10-minute cron was removed; this hand-maintained bootstrap stays
-# manually dispatchable via `gh workflow run watchdog.yml --ref main`.
+# R3958/R3960 (2026-12-18): operator first asked to cancel CI scheduled tasks,
+# then clarified the watchdog itself must keep running — without a scheduled
+# tick, once no iterate run is in flight nothing auto-dispatches the next one.
+# iterate.yml stays manual/relay/watchdog dispatched (no schedule); this
+# watchdog keeps the every-10-minute schedule as the auto-start bootstrap and
+# remains manually dispatchable via `gh workflow run watchdog.yml --ref main`.
 on:
+  schedule:
+    - cron: "*/10 * * * *"
   workflow_dispatch:
 
 concurrency:
