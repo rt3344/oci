@@ -81,7 +81,13 @@ req_has() { [ -s "$DIR/$1.json" ] && jq -e "$2" "$DIR/$1.json" >/dev/null 2>&1; 
 
 out=""; rc=0
 run_w() { out=$(HOME="$H" GITHUB_RUN_ID="$RUNID" bash "$W" "${1:-429-streak-1}" 2>&1); rc=$?; }
+run_w_only() { out=$(HOME="$H" GITHUB_RUN_ID="$RUNID" ROLLOVER_ONLY_SID="$1" bash "$W" "${2:-429-streak-1}" 2>&1); rc=$?; }
 grep_out() { grep -q -- "$1" <<< "$out"; }
+marker() {
+  jq -e --arg sid "$1" --arg run "$RUNID" --argjson first "$2" \
+    '.sessions[$sid].requestedRun == $run and .sessions[$sid].requestedFirst429At == $first' \
+    "$OC/quota-429-streaks.json" >/dev/null 2>&1
+}
 
 # --- disabled / no config --------------------------------------------------
 mkroot
@@ -240,6 +246,149 @@ ck "stopped owners on different exits: lone exit waits for its second 429" \
      && grep_out 'waiting for the second consecutive 429 (1/2)' && echo 0 || echo 1)"
 ck "a lone exit is not marked deferred by other exits' candidates" \
   "$(jq -e '.sessions.ses_A.deferred == false and .sessions.ses_B.deferred == false' "$OC/quota-429-streaks.json" >/dev/null && echo 0 || echo 1)"
+
+# --- R3955: extra-exit filter + queued-request idempotence ----------------
+# An extra-exit 429 only knows its own session/lane. `ROLLOVER_ONLY_SID` must
+# filter candidates only: another lane's earlier first-429 must not steal the
+# request, while bound-session state, deferred merges and same-exit counting
+# remain global.
+mkroot; reg; chat tg-chats.json ses_A ""; chat tg-chats-bot6.json ses_B ""
+assign exit-assign-bot6.json ses_B 5
+ev ses_A 1000 1000 2; ev_keep ses_B 2000 2000 2
+run_w
+ck "R3955 control: unfiltered multi-session still picks the earliest 429" \
+  "$([ "$(reqs)" -eq 1 ] && req_has ses_A '.sid == "ses_A"' && echo 0 || echo 1)"
+
+mkroot; reg; chat tg-chats.json ses_A ""; chat tg-chats-bot6.json ses_B ""
+assign exit-assign-bot6.json ses_B 5
+ev ses_A 1000 1000 2; ev_keep ses_B 2000 2000 2
+run_w_only ses_B
+ck "R3955: ROLLOVER_ONLY_SID picks its session even when another 429 is earlier" \
+  "$([ "$(reqs)" -eq 1 ] && req_has ses_B '.sid == "ses_B" and .first429At == 2000' \
+     && grep_out 'rollover_candidates=1' && grep_out 'rollover_triggered=1' && echo 0 || echo 1)"
+ck "R3955: filtered candidate does not defer or prune other bound sessions" \
+  "$(jq -e '.sessions.ses_A.streak == 2 and .sessions.ses_A.deferred == false' "$OC/quota-429-streaks.json" >/dev/null && echo 0 || echo 1)"
+
+# Per-session consecutive count (operator: "应该是基于会话计算连续429"): another
+# session's longer streak must not advance this session's second-429 gate, and
+# rotating this lane's egress IP between its 1st and 2nd 429 must not reset it.
+mkroot; reg; chat tg-chats.json ses_A ""; chat tg-chats-bot6.json ses_B ""
+assign exit-assign-bot6.json ses_B 5
+ev ses_A 1000 1000 1 false false 0 "$RUNID" 198.51.100.1
+ev_keep ses_B 900 1500 5
+run_w_only ses_A "429-extra-exit"
+ck "R3955: per-session count ignores another session's streak and waits on 1st 429" \
+  "$([ "$(reqs)" -eq 0 ] && grep_out 'rollover_candidates=1' \
+     && grep_out 'rollover_triggered=0' \
+     && grep_out 'waiting for the second consecutive 429 (1/2)' && echo 0 || echo 1)"
+ev ses_A 1000 2000 2 false false 0 "$RUNID" 198.51.100.2
+ev_keep ses_B 900 1500 5
+run_w_only ses_A "429-extra-exit"
+ck "R3955: per-session second 429 after egress IP rotation triggers only that session" \
+  "$([ "$(reqs)" -eq 1 ] \
+     && req_has ses_A '.sid == "ses_A" and .first429At == 1000 and .reason == "429-extra-exit"' \
+     && [ ! -e "$DIR/ses_B.json" ] \
+     && grep_out 'rollover_triggered=1' && echo 0 || echo 1)"
+
+# R3784 same-exit counting still sees the other active session on that lane.
+mkroot; reg; chat tg-chats.json ses_A ""; chat tg-chats-bot6.json ses_B ""
+assign exit-assign-primary.json ses_A 5
+assign exit-assign-bot6.json ses_B 5
+ev ses_A 1000 1000 1; ev_keep ses_B 2000 2000 1
+run_w_only ses_B
+ck "R3955: ROLLOVER_ONLY_SID keeps same-exit active-session counting (R3784)" \
+  "$([ "$(reqs)" -eq 1 ] && req_has ses_B '.sid == "ses_B"' \
+     && grep_out 'rollover_mode=multi' && grep_out 'rollover_active_exit=2' && echo 0 || echo 1)"
+
+# Deferred leftovers from an earlier round are still merged/persisted even
+# when the extra-exit filter excludes them from selection.
+mkroot; reg; chat tg-chats.json ses_A ""; chat tg-chats-bot6.json ses_B ""
+assign exit-assign-bot6.json ses_B 5
+jq -n --argjson f 1000 --argjson l "$((NOW - 5000))" --argjson d "$((NOW - 4000))" \
+  '{sessions:{ses_A:{streak:2,first429At:$f,last429At:$l,deferred:true,deferredAt:$d}}}' \
+  > "$OC/quota-429-streaks.json"
+ev ses_B 2000 2000 2
+jq --argjson f 1000 --argjson l "$((NOW - 5000))" \
+  '.sessions.ses_A={run:"old-run",first429At:$f,last429At:$l,streak:2,userInitiated:false,continuation:false,healthyAt:0}' \
+  "$OC/quota-429-evidence.json" > "$tmp/x" && mv "$tmp/x" "$OC/quota-429-evidence.json"
+run_w_only ses_B
+ck "R3955: filter preserves deferred candidates merged from an earlier round" \
+  "$([ "$(reqs)" -eq 1 ] && req_has ses_B '.sid == "ses_B"' \
+     && jq -e '.sessions.ses_A.deferred == true' "$OC/quota-429-streaks.json" >/dev/null \
+     && echo 0 || echo 1)"
+
+mkroot; reg; chat tg-chats.json ses_A ""
+ev ses_A 1000 1000 2
+run_w_only ses_B
+ck "R3955: valid filter with no fresh evidence selects nothing (no unfiltered fallback)" \
+  "$([ "$(reqs)" -eq 0 ] && grep_out 'ROLLOVER_ONLY_SID' \
+     && grep_out 'no fresh 429 candidate' && grep_out 'rollover_candidates=0' \
+     && grep_out 'rollover_triggered=0' && echo 0 || echo 1)"
+
+mkroot; reg; chat tg-chats.json ses_A ""
+ev ses_A 1000 1000 2
+run_w_only ""
+ck "R3955: empty ROLLOVER_ONLY_SID fails closed without a request" \
+  "$([ "$(reqs)" -eq 0 ] && grep_out 'invalid ROLLOVER_ONLY_SID' \
+     && grep_out 'rollover_candidates=0' && grep_out 'rollover_triggered=0' && echo 0 || echo 1)"
+ck "R3955: fail-closed evaluation still persists per-session state" \
+  "$(jq -e '.sessions.ses_A.streak == 2' "$OC/quota-429-streaks.json" >/dev/null && echo 0 || echo 1)"
+
+mkroot; reg; chat tg-chats.json ses_A ""
+ev ses_A 1000 1000 2
+run_w_only 'ses_A/../evil'
+ck "R3955: malformed ROLLOVER_ONLY_SID fails closed without a request" \
+  "$([ "$(reqs)" -eq 0 ] && grep_out 'invalid ROLLOVER_ONLY_SID' \
+     && grep_out 'rollover_candidates=0' && echo 0 || echo 1)"
+
+# Idempotence for the exact (run, first429At) evidence.
+mkroot; reg; chat tg-chats.json ses_A ""
+ev ses_A 1000 1000 2; run_w
+ck "R3955: actionable trigger records the (run, first429At) marker" \
+  "$([ "$(reqs)" -eq 1 ] && marker ses_A 1000 && echo 0 || echo 1)"
+jq '.sentinel = "keep"' "$DIR/ses_A.json" > "$tmp/x" && mv "$tmp/x" "$DIR/ses_A.json"
+run_w
+ck "R3955: same evidence re-evaluation does not rewrite the queued request" \
+  "$(req_has ses_A '.sentinel == "keep"' && grep_out 'already-queued request' \
+     && grep_out 'rollover_triggered=0' && echo 0 || echo 1)"
+ck "R3955: already-queued candidate stays counted so healthy cleanup keeps evidence" \
+  "$(grep_out 'rollover_candidates=1' && grep_out 'rollover_mode=single' && echo 0 || echo 1)"
+rm -f "$DIR/ses_A.json"
+run_w
+ck "R3955: same evidence cannot recreate a deleted/consumed request" \
+  "$([ "$(reqs)" -eq 0 ] && grep_out 'rollover_triggered=0' && marker ses_A 1000 && echo 0 || echo 1)"
+
+mkroot; reg; chat tg-chats.json ses_A ""
+ev ses_A 1000 1000 2; run_w
+ev ses_A 2000 2000 2; run_w
+ck "R3955: a new quota sequence clears the old marker and switches again" \
+  "$([ "$(reqs)" -eq 1 ] && req_has ses_A '.first429At == 2000' \
+     && grep_out 'rollover_triggered=1' && marker ses_A 2000 && echo 0 || echo 1)"
+
+mkroot; reg; chat tg-chats.json ses_A ""
+ev ses_A 1000 1000 2
+printf '{"stopped":true}\n' > "$OC/loop-ctl.json"
+run_w
+ck "R3955: waiting owner keeps request without writing the idempotence marker" \
+  "$([ "$(reqs)" -eq 1 ] && grep_out 'rollover_waiting=1' \
+     && ! marker ses_A 1000 \
+     && [ "$(jq -r '.sessions.ses_A.requestedRun // ""' "$OC/quota-429-streaks.json")" = "" ] \
+     && echo 0 || echo 1)"
+rm -f "$OC/loop-ctl.json"
+run_w
+ck "R3955: waiting request becomes actionable on the same evidence" \
+  "$([ "$(reqs)" -eq 1 ] && grep_out 'rollover_triggered=1' && marker ses_A 1000 \
+     && req_has ses_A '.sid == "ses_A"' && echo 0 || echo 1)"
+
+mkroot; reg; chat tg-chats.json ses_A ""
+ev ses_A 1000 1000 2
+mkdir -p "$DIR"
+jq -n '{sid:"ses_A",stale:true}' > "$DIR/ses_A.json"
+run_w
+ck "R3955: existing request file without marker does not suppress an actionable trigger" \
+  "$([ "$(reqs)" -eq 1 ] && grep_out 'rollover_triggered=1' && marker ses_A 1000 \
+     && req_has ses_A '.sid == "ses_A" and (.stale // false) == false and .first429At == 1000' \
+     && echo 0 || echo 1)"
 
 # --- deferred leftovers ----------------------------------------------------
 mkroot; reg; chat tg-chats.json ses_A ""

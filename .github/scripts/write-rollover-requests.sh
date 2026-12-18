@@ -56,6 +56,7 @@
 #        QUOTA_429_STREAKS_PATH   (default $HOME/.config/opencode/quota-429-streaks.json)
 #        GITHUB_RUN_ID            current run (evidence freshness)
 #        ROLLOVER_429_COUNTER     post-increment 429 counter (single-session gate)
+#        ROLLOVER_ONLY_SID        extra-exit 429: evaluate only this session
 #        ROLLOVER_ON_429=0        disables writing entirely
 set +eu
 
@@ -159,6 +160,26 @@ if [ -s "$EVIDENCE" ]; then
 fi
 [ -n "$EVID_JSON" ] || EVID_JSON='{}'
 
+# R3955: an extra-exit 429 only knows which session's lane hit quota. The
+# caller passes ROLLOVER_ONLY_SID so an earlier first-429 session on another
+# lane cannot hide this lane's candidate. Apply the filter ONLY to the
+# candidate list below: SIDS/NEW rebuild, deferred merge, active-exit counting
+# and streaks persistence must still see every bound session. A set-but-empty
+# or malformed value fails closed (no candidate) instead of falling back to an
+# unfiltered switch.
+ONLY_SET=0
+ONLY_VALID=0
+ONLY_SID=""
+if [ "${ROLLOVER_ONLY_SID+x}" = "x" ]; then
+  ONLY_SET=1
+  ONLY_SID="$ROLLOVER_ONLY_SID"
+  if printf '%s' "$ONLY_SID" | grep -Eq '^ses_[A-Za-z0-9_-]+$'; then
+    ONLY_VALID=1
+  else
+    echo "rollover: invalid ROLLOVER_ONLY_SID; selecting no candidate" >&2
+  fi
+fi
+
 # Rebuild from the current bound set only: a session without 429 evidence in
 # THIS run gets no entry (streak broken), regardless of older evidence.
 NEW=$(jq -cn --argjson ts "$TS" --arg run "$RUN" '{updatedAt:$ts,run:$run,sessions:{}}')
@@ -231,6 +252,13 @@ while IFS= read -r sid; do
             userInitiatedKnown: (($p.userInitiatedKnown // false) or $known),
             deferred: (($p.deferred // false) == true),
             deferredAt: ($p.deferredAt // 0),
+            # R3955: idempotence marker for the exact (run, first429At)
+            # evidence that already produced a request. Keep it across
+            # rebuilds; a new quota sequence starts clean.
+            requestedRun:
+              (if $first > ($p.last429At // 0) then "" else ($p.requestedRun // "") end),
+            requestedFirst429At:
+              (if $first > ($p.last429At // 0) then 0 else ($p.requestedFirst429At // 0) end),
             sourceRun: $run
           }' 2>/dev/null)
       [ -n "$UPDATED" ] && NEW="$UPDATED"
@@ -284,6 +312,10 @@ if [ "$PREV" != "{}" ] && [ "$EVID_JSON" != "{}" ]; then
               userInitiatedKnown: (($p.userInitiatedKnown // false) or ($e | has("userInitiated"))),
               deferred: true,
               deferredAt: ($p.deferredAt // $now),
+              requestedRun:
+                (if $first > ($p.last429At // 0) then "" else ($p.requestedRun // "") end),
+              requestedFirst429At:
+                (if $first > ($p.last429At // 0) then 0 else ($p.requestedFirst429At // 0) end),
               sourceRun: ($e.run // $p.sourceRun // "")
             }}
         ) as $d (.; if .sessions[$d.sid] then . else .sessions[$d.sid] = $d.entry end)
@@ -311,6 +343,20 @@ CANDIDATES=$(printf '%s' "$NEW" | jq -c '
 [ -n "$CANDIDATES" ] || CANDIDATES='[]'
 CANDIDATE_N=$(printf '%s' "$CANDIDATES" | jq -r 'length' 2>/dev/null || echo 0)
 case "$CANDIDATE_N" in ''|*[!0-9]*) CANDIDATE_N=0 ;; esac
+if [ "$ONLY_SET" = "1" ]; then
+  if [ "$ONLY_VALID" = "1" ]; then
+    CANDIDATES=$(printf '%s' "$CANDIDATES" | jq -c --arg sid "$ONLY_SID" \
+      '[.[] | select(.sid == $sid)]' 2>/dev/null || true)
+    [ -n "$CANDIDATES" ] || CANDIDATES='[]'
+  else
+    CANDIDATES='[]'
+  fi
+  CANDIDATE_N=$(printf '%s' "$CANDIDATES" | jq -r 'length' 2>/dev/null || echo 0)
+  case "$CANDIDATE_N" in ''|*[!0-9]*) CANDIDATE_N=0 ;; esac
+  if [ "$CANDIDATE_N" -eq 0 ] && [ "$ONLY_VALID" = "1" ]; then
+    echo "rollover: ROLLOVER_ONLY_SID $(redact_sid "$ONLY_SID") has no fresh 429 candidate" >&2
+  fi
+fi
 
 # R2797: do not chain a rollover from the synthetic 429 produced by the previous
 # rollover's seed prompt. Legacy evidence (no explicit userInitiated) keeps the
@@ -551,6 +597,23 @@ if [ "$CANDIDATE_N" -gt 0 ]; then
       | "rollover_candidate: sid=\($sid[0:8])… streak=\($streak) first429=\($n.first429At // 0) last429=\($n.last429At // 0) healthy=\($e.healthyAt // 0) exit=\($e.egress_ip // "-") run=\($e.run // "-") action=\($action) reason=\($reason)"
     ' 2>/dev/null || true
 fi
+# R3955: repeated evaluation of the same evidence (e.g. an extra-exit 429
+# followed by the canonical hot switch / round end) must not rewrite or
+# re-trigger a request that was already queued for this exact (run,
+# first429At). Only an actionable trigger sets the marker below; a waiting
+# request leaves no marker so it can still become actionable later. The
+# candidate stays visible in rollover_candidates so a healthy round does not
+# mistake the already-queued request for stale evidence and delete it.
+REQUESTED_ALREADY=0
+if [ -n "$CHOSEN" ]; then
+  REQUESTED_ALREADY=$(printf '%s' "$NEW" | jq -r --arg sid "$CHOSEN" --arg run "$RUN" '
+    (.sessions[$sid] // {}) as $s
+    | if (($s.requestedRun // "") == $run)
+         and (($s.requestedFirst429At // 0) > 0)
+         and (($s.requestedFirst429At // 0) == ($s.first429At // 0))
+      then 1 else 0 end' 2>/dev/null || echo 0)
+  [ "$REQUESTED_ALREADY" = "1" ] || REQUESTED_ALREADY=0
+fi
 if [ -n "$CHOSEN" ]; then
   FILE="$DIR/$CHOSEN.json"
   TMP="$FILE.tmp.$$"
@@ -560,7 +623,13 @@ if [ -n "$CHOSEN" ]; then
   [ "$CHOSEN_CONT" = "true" ] || CHOSEN_CONT=false
   CHOSEN_FIRST=$(printf '%s' "$NEW" | jq -r --arg sid "$CHOSEN" '.sessions[$sid].first429At // 0' 2>/dev/null || echo 0)
   case "$CHOSEN_FIRST" in ''|*[!0-9]*) CHOSEN_FIRST=0 ;; esac
-  if jq -n \
+  if [ "$REQUESTED_ALREADY" = "1" ]; then
+    echo "rollover: request already queued for $(redact_sid "$CHOSEN") (reason=$REASON, first429At=$CHOSEN_FIRST, run=$RUN); not rewriting or re-triggering"
+    NEW=$(printf '%s' "$NEW" | jq -c --arg sid "$CHOSEN" '
+      .sessions[$sid].streak = 0
+      | .sessions[$sid].deferred = false
+      | .sessions[$sid].deferredAt = 0' 2>/dev/null || printf '%s' "$NEW")
+  elif jq -n \
       --arg sid "$CHOSEN" \
       --argjson ts "$TS" \
       --argjson first "$CHOSEN_FIRST" \
@@ -576,10 +645,13 @@ if [ -n "$CHOSEN" ]; then
       # the remaining sessions wait for later rounds instead of all switching at once.
       # R2914: the chosen one is no longer deferred; the leftover candidates are
       # marked below so they survive the next run.
-      NEW=$(printf '%s' "$NEW" | jq -c --arg sid "$CHOSEN" '
+      # R3955: persist the idempotence marker only for an actionable trigger.
+      NEW=$(printf '%s' "$NEW" | jq -c --arg sid "$CHOSEN" --arg run "$RUN" --argjson first "$CHOSEN_FIRST" '
         .sessions[$sid].streak = 0
         | .sessions[$sid].deferred = false
-        | .sessions[$sid].deferredAt = 0' 2>/dev/null || printf '%s' "$NEW")
+        | .sessions[$sid].deferredAt = 0
+        | .sessions[$sid].requestedRun = $run
+        | .sessions[$sid].requestedFirst429At = $first' 2>/dev/null || printf '%s' "$NEW")
       echo "rollover request written: $(redact_sid "$CHOSEN") (reason=$REASON, dir=$DIR)"
     else
       # R2780: the owner is stopped/halted/offline. Keep the request durable so
@@ -600,7 +672,7 @@ fi
 # candidate deferred for the next attempt; there is no provider cooldown path.
 MARK_ALL=0
 MARK_EXCEPT=""
-if [ -n "$CHOSEN" ] && { [ "$TRIGGERED" = "1" ] || [ "$WAITING" = "1" ]; }; then
+if [ -n "$CHOSEN" ] && { [ "$TRIGGERED" = "1" ] || [ "$WAITING" = "1" ] || [ "$REQUESTED_ALREADY" = "1" ]; }; then
   MARK_EXCEPT="$CHOSEN"
 elif [ -n "$CHOSEN" ]; then
   MARK_ALL=1
@@ -638,6 +710,8 @@ else
   if [ "$WAITING" = "1" ]; then
     echo "rollover: request queued for a waiting session; switch happens after the Bot resumes"
     echo "rollover_waiting=1"
+  elif [ "$REQUESTED_ALREADY" = "1" ]; then
+    echo "rollover: $CANDIDATE_N candidate(s) include an already-queued request (mode=$MODE); keeping it without rewriting"
   elif [ "$CANDIDATE_N" -gt 0 ]; then
     echo "rollover: $CANDIDATE_N session(s) with 429 evidence but no switch this round (mode=$MODE)"
   else

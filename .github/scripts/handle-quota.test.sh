@@ -63,8 +63,36 @@ sid_owner_seed_pending() { SEED_CALL="$1|${2:-}"; return "$SEED_RC"; }
 eval "$le"
 eval "$hq"
 
+# R3955: stub the rollover writer that handle_quota invokes for extra-exit
+# 429s. It records args/env and writes both streams so the test can verify the
+# caller's exact invocation and WATCH_LOG redirection without running the real
+# writer.
+STUB_DIR="$TD/scripts"
+STUB_CALLS="$TD/stub.calls"
+STUB_RC_FILE="$TD/stub.rc"
+WATCH_LOG="$TD/watch.log"
+mkdir -p "$STUB_DIR"
+cat > "$STUB_DIR/write-rollover-requests.sh" <<EOF
+#!/usr/bin/env bash
+{
+  printf 'reason=%s\n' "\${1:-}"
+  printf 'only=%s\n' "\${ROLLOVER_ONLY_SID-<unset>}"
+  printf 'counter=%s\n' "\${ROLLOVER_429_COUNTER-<unset>}"
+} >> "$STUB_CALLS"
+printf '%s\n' 'stub-stdout'
+printf '%s\n' 'stub-stderr' >&2
+rc=0
+[ -s "$STUB_RC_FILE" ] && rc=\$(cat "$STUB_RC_FILE")
+exit "\$rc"
+EOF
+chmod +x "$STUB_DIR/write-rollover-requests.sh"
+
 reset_state() {
   : > "$LOG"
+  : > "$WATCH_LOG"
+  : > "$STUB_CALLS"
+  rm -f "$STUB_RC_FILE"
+  SCRIPT_DIR="$STUB_DIR"
   NOW=$SEL_EPOCH
   selected_at=$SEL_EPOCH
   CUR_UP="direct"
@@ -88,8 +116,14 @@ qline() {
     "$msg_at" "${Q_UP:-direct}" "$extra"
 }
 run() { handle_quota "$(qline "${1:-$AFTER_ISO}" "${2:-}")"; }
+extra_line() {
+  local sid="$1" prov="${2:-opencode-x9}" msg="${3:-$AFTER_ISO}"
+  printf 'src=auto-continue this_run=true msg_at=%s error=provider.free-limit upstream=direct provider_id=%s, session=%s, retry_after_s=60, name=provider.free-limit' \
+    "$msg" "$prov" "$sid"
+}
 
 ignored() { [ -z "$BL" ] && [ -z "$REC" ]; }
+stub_count() { awk '/^reason=/{n++} END{print n+0}' "$STUB_CALLS" 2>/dev/null; }
 took_action() { [ -n "$BL" ] && [ -n "$REC" ]; }
 
 # ------------------------------------------------------------ source filters
@@ -135,6 +169,63 @@ run "$AFTER_ISO" "provider_id=opencode-x"; ck "R3770: a non-alias provider-like 
 
 reset_state
 run "$AFTER_ISO" "provider_id=?"; ck "R3770: unknown provider is treated as canonical" "$(took_action; echo $?)"
+
+# ------------------------------------------------- R3955 extra-exit rollover
+reset_state
+rc=0; handle_quota "$(extra_line ses_ExtraA)" || rc=$?
+ck "R3955 control: extra-exit 429 is still ignored for canonical stop/blacklist" \
+  "$([ "$rc" -eq 0 ] && [ -z "$BL" ] && [ -z "$REC" ] && echo 0 || echo 1)"
+ck "R3955: extra-exit 429 calls writer once with sid filter and zero counter" \
+  "$([ "$(stub_count)" -eq 1 ] && grep -qx 'reason=429-extra-exit' "$STUB_CALLS" \
+     && grep -qx 'only=ses_ExtraA' "$STUB_CALLS" && grep -qx 'counter=0' "$STUB_CALLS" && echo 0 || echo 1)"
+ck "R3955: writer stdout/stderr are redirected to WATCH_LOG" \
+  "$(grep -qx 'stub-stdout' "$WATCH_LOG" && grep -qx 'stub-stderr' "$WATCH_LOG" && echo 0 || echo 1)"
+
+reset_state
+rc=0
+handle_quota "$(extra_line ses_ExtraA)" || rc=$?
+handle_quota "$(extra_line ses_ExtraA)" || rc=$?
+ck "R3955: consecutive extra-exit 429 lines each feed the writer" \
+  "$([ "$rc" -eq 0 ] && [ -z "$BL" ] && [ -z "$REC" ] && [ "$(stub_count)" -eq 2 ] && echo 0 || echo 1)"
+
+reset_state
+handle_quota "src=auto-continue this_run=true msg_at=$AFTER_ISO provider_id=opencode-x12, session=ses_Space_9-z retry_after_s=60"
+ck "R3955: session id is parsed from comma/space delimited log fields" \
+  "$(grep -qx 'only=ses_Space_9-z' "$STUB_CALLS" && grep -qx 'reason=429-extra-exit' "$STUB_CALLS" && echo 0 || echo 1)"
+
+reset_state
+rc=0; handle_quota "$(extra_line 'ses_A/../evil')" || rc=$?
+ck "R3955: malformed session id never calls the writer" \
+  "$([ "$rc" -eq 0 ] && [ -z "$BL" ] && [ -z "$REC" ] && [ "$(stub_count)" -eq 0 ] && echo 0 || echo 1)"
+ck "R3955: malformed session id still logs the extra-exit ignore" \
+  "$(grep -q 'quota 429 on extra exit provider=opencode-x9; not canonical egress evidence; ignoring for stop/blacklist' "$LOG" && echo 0 || echo 1)"
+
+reset_state
+handle_quota "src=auto-continue this_run=true msg_at=$AFTER_ISO provider_id=opencode-x9, retry_after_s=60"
+ck "R3955: missing session field never calls the writer" \
+  "$([ -z "$BL" ] && [ -z "$REC" ] && [ "$(stub_count)" -eq 0 ] && echo 0 || echo 1)"
+
+reset_state
+handle_quota "$(extra_line not_a_session)"
+ck "R3955: non-session owner value never calls the writer" \
+  "$([ -z "$BL" ] && [ -z "$REC" ] && [ "$(stub_count)" -eq 0 ] && echo 0 || echo 1)"
+
+reset_state
+SCRIPT_DIR="$TD/missing-scripts"
+rc=0; handle_quota "$(extra_line ses_Missing)" || rc=$?
+ck "R3955: a missing writer script is non-fatal and does not blacklist" \
+  "$([ "$rc" -eq 0 ] && [ -z "$BL" ] && [ -z "$REC" ] && echo 0 || echo 1)"
+
+reset_state
+printf '1\n' > "$STUB_RC_FILE"
+rc=0; handle_quota "$(extra_line ses_FailStillOk)" || rc=$?
+ck "R3955: writer failure never aborts handle_quota or changes canonical state" \
+  "$([ "$rc" -eq 0 ] && [ -z "$BL" ] && [ -z "$REC" ] && [ "$(stub_count)" -eq 1 ] && echo 0 || echo 1)"
+
+reset_state
+handle_quota "$(qline "$AFTER_ISO" "provider_id=opencode, session=ses_AbCdEf")"
+ck "R3955: canonical 429 still acts and never invokes the writer" \
+  "$(took_action && [ "$(stub_count)" -eq 0 ] && echo 0 || echo 1)"
 
 reset_state
 handle_quota "src=auto-continue this_run=true upstream=direct"

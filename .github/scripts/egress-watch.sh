@@ -942,6 +942,18 @@ handle_quota() {
   err_provider=$(printf '%s' "$line" | sed -nE 's/.*provider_id=([^ ,)]+).*/\1/p' | head -1)
   if printf '%s' "$err_provider" | grep -qE '^opencode-x[0-9]+$'; then
     log "quota 429 on extra exit provider=$err_provider; not canonical egress evidence; ignoring for stop/blacklist"
+    # R3955 (operator: "额外出口连续 429 按 R2915 在第二次连续 429 时触发换 IP + 换会话"):
+    # the lane 429 must still feed the per-session rollover decision. Only this
+    # session is evaluated (an earlier first-429 session on another lane must
+    # not hide it), and no canonical stop/blacklist/record path is touched.
+    sid=$(printf '%s' "$line" | sed -nE 's/.*session=([^ ,)]+).*/\1/p' | head -1)
+    if printf '%s' "$sid" | grep -Eq '^ses_[A-Za-z0-9_-]+$' \
+       && [ -n "${SCRIPT_DIR:-}" ] \
+       && [ -f "$SCRIPT_DIR/write-rollover-requests.sh" ]; then
+      ROLLOVER_ONLY_SID="$sid" ROLLOVER_429_COUNTER=0 \
+        bash "$SCRIPT_DIR/write-rollover-requests.sh" "429-extra-exit" \
+        >> "${WATCH_LOG:-/dev/null}" 2>&1 || true
+    fi
     return 0
   fi
   msg_at=$(printf '%s' "$line" | sed -nE 's/.*msg_at=([^ ,)]+).*/\1/p' | head -1)
