@@ -1,4 +1,4 @@
-# 主 Bot `/start` 唤醒 CI（R3945；R3946 来源区分）
+# 主 Bot `/start` 唤醒 CI（R3945；R3946 来源区分；R3952 双门槛预算门）
 
 日期：2026-12-17
 
@@ -22,13 +22,15 @@
   的保持；仍先检查 workflow 是否 active，再检查预算，然后照常
   `gh workflow run iterate.yml -f resume=true -f "start_source=$dispatch_src" --ref main --repo "$repo"`。
   命中时 `dispatch_src=user`、`budget_mode=user`：
-  - 预算检查按用户门槛（剩余 >=30 分钟即可；不足 30 分钟时仍放行，
-    由 iterate 的 reserve 把账本归零并授予满额 3600 秒）；
+  - 预算检查走用户门槛 `--mode user`：`remaining >= 1800`（默认 30 分钟，
+    阈值钳制在 `margin+1 .. limit`），没有归零或 reset 旁路；不足时与
+    其他来源一样等待渐进恢复攒够 30 分钟；
   - dispatch 的 `start_source=user` 会让 iterate 的
     `Resume loop on manual dispatch` 清掉暂停与失败 streak。
 - 未命中时是普通看门狗自动启动：`dispatch_src=auto`、`budget_mode=auto`，
-  要求预算剩余满 1 小时（3600 秒），且 `start_source=auto` 不会清除
-  运营者设置的 `CI_LOOP_PAUSED`。
+  走自动门槛 `--mode auto`：`remaining >= 5400`（默认攒满 90 分钟）；预算
+  不足时跳过 dispatch，且 `start_source=auto` 不会清除运营者设置的
+  `CI_LOOP_PAUSED`。
 - 没有命中、凭据缺失或 Telegram/JSON 失败时保持原有看门狗行为；失败只告警，
   不把一次窥视故障当成启动信号。
 - 有 iterate run 在飞时不窥视，避免与桥的 `getUpdates` 并发（Telegram 409）。
@@ -48,5 +50,6 @@
 `/start@bot`、payload、旧 `/start` 在多条更新中的匹配、`/started` 不误判、
 负 offset 只读 URL、HTTP/网络/JSON/凭据失败 fail-closed，以及 watchdog
 「先查活跃 run、再窥视、命中才绕过暂停/取消、仍保留 workflow/预算门」的接线，
-同时锁定 `/start` 唤醒走 `user` 门槛/来源而普通 watchdog 派发走 `auto`。
+同时锁定 `/start` 唤醒走用户门槛（30 分钟）、普通 watchdog 派发走自动门槛
+（90 分钟），同时保留 `user` / `auto` 来源与预算模式的对应关系。
 测试登记在 `iterate.yml`，由 `test-registry.test.sh` 检查超时与注册。
