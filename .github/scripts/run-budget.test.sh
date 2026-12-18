@@ -507,8 +507,8 @@ checks.append(('iterate derives start mode from event + start_source, failing cl
                "CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.start_source != 'auto' && 'user' || 'auto' }}" in wf))
 checks.append(('R3958: iterate has no schedule trigger (manual dispatch only)',
                '\n  schedule:' not in wf and 'cron:' not in wf))
-checks.append(('R3958: watchdog has no schedule trigger (manual dispatch only)',
-               '\n  schedule:' not in wd and 'cron:' not in wd))
+checks.append(('R3960: watchdog keeps 10-minute schedule trigger (auto-start bootstrap)',
+               '\n  schedule:' in wd and 'cron: "*/10 * * * *"' in wd))
 
 pre = wf[wf.index('- name: Stale commit check'):wf.index('\n  iterate:\n')]
 checks.append(('preflight checks budget before stale-run-guard',
