@@ -1598,6 +1598,10 @@ elif [ "$HOT_SWITCH_EFFECTIVE" != "1" ] && [ -f "$EGRESS_DIR/hot-switch.request"
   say "hot switch: request ignored (mode disabled); ending this round normally"
   rm -f "$EGRESS_DIR/hot-switch.request" 2>/dev/null || true
 fi
+# R3964: true only when this round ended through auto-continue's round-end
+# marker for an extra exit (opencode-xN). Its 429/free-limit is that lane's
+# own limit, not canonical quota evidence.
+ROUND_END_EXTRA_EXIT=false
 if [ -f "$EGRESS_DIR/stop" ]; then
   STOP_REASON=$(tr '\n' ' ' < "$EGRESS_DIR/stop" 2>/dev/null | cut -c1-300)
   echo "watcher_stop=true" >> "$GITHUB_OUTPUT"
@@ -1631,10 +1635,16 @@ elif [ -f "$RUNNER_TEMP/round-end.json" ]; then
   # CI_FAIL_STREAK forever. The marker carries whether any healthy turn ran.
   STOP_REASON=$(jq -r '.reason // "auto-continue ended the round"' "$RUNNER_TEMP/round-end.json" 2>/dev/null || echo "auto-continue ended the round")
   ROUND_SUCCESS=$(jq -r '.success // false' "$RUNNER_TEMP/round-end.json" 2>/dev/null || echo false)
+  if hot_switch_round_end_is_extra_exit "$RUNNER_TEMP/round-end.json"; then
+    ROUND_END_EXTRA_EXIT=true
+  fi
+  echo "round_end_extra_exit=${ROUND_END_EXTRA_EXIT}" >> "$GITHUB_OUTPUT"
   echo "watcher_stop=true" >> "$GITHUB_OUTPUT"
   echo "watcher_reason=auto-continue: ${STOP_REASON}" >> "$GITHUB_OUTPUT"
   echo "round_success=${ROUND_SUCCESS}" >> "$GITHUB_OUTPUT"
-  if printf '%s' "$STOP_REASON" | grep -qiE 'quota|free[- ]limit|FreeUsageLimitError|provider\.free-limit'; then
+  # R3964: an extra-exit 429 is scoped to that lane, not canonical quota.
+  if [ "$ROUND_END_EXTRA_EXIT" != "true" ] \
+     && printf '%s' "$STOP_REASON" | grep -qiE 'quota|free[- ]limit|FreeUsageLimitError|provider\.free-limit'; then
     echo "egress_quota_stop=true" >> "$GITHUB_OUTPUT"
   fi
   # R2620 (operator: "改为出现一个429就重启吧"): a single verified
@@ -1655,6 +1665,7 @@ fi
 # post-stop fallback when the live probe already wrote its meta.
 if [ "${EGRESS_QUOTA_PROBE:-1}" != "0" ] \
    && ! grep -qx 'probe_target=current' "$EGRESS_DIR/quota-probe.meta" 2>/dev/null \
+   && [ "$ROUND_END_EXTRA_EXIT" != "true" ] \
    && printf '%s' "${STOP_REASON:-}" | grep -qiE 'quota 429|FreeUsageLimit|provider\.free-limit'; then
   section "quota probe"
   echo "post-stop fallback (live probe did not run)"

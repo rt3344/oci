@@ -134,6 +134,71 @@ newcase 22
 printf '%s\n' 'three consecutive egress transport failures (last=connect, upstream=relay:1.2.3.4)' > "$CASE/egress/stop"
 ck "generic transport-failure stop still relays" "$(run)" ""
 
+# R3964: round-end.json carries structured provider/extraExit. A 429/free-limit
+# on an extra exit (opencode-xN) is that lane's own limit, not canonical quota.
+extra() { if hot_switch_round_end_is_extra_exit "${1:-$CASE/runner/round-end.json}"; then echo true; else echo false; fi; }
+
+newcase 23
+printf '%s\n' '{"reason":"dead-loop trip: provider.free-limit idle=337s","success":false,"provider":"opencode-x3","source":"dead-loop-trip"}' > "$CASE/runner/round-end.json"
+ck "extra-exit dead-loop trip reason -> relay" "$(run)" ""
+ck "helper recognizes alias provider" "$(extra)" "true"
+
+newcase 24
+printf '%s\n' '{"reason":"error stall >= 5min (FreeUsageLimitError)","success":false,"extraExit":true}' > "$CASE/runner/round-end.json"
+ck "explicit extraExit marker -> relay" "$(run)" ""
+ck "helper recognizes explicit extraExit" "$(extra)" "true"
+
+newcase 25
+printf '%s\n' '{"reason":"quota 429","success":false,"extraExit":true,"provider":"opencode"}' > "$CASE/runner/round-end.json"
+ck "explicit extraExit beats canonical provider" "$(run)" ""
+ck "helper explicit extraExit true wins" "$(extra)" "true"
+
+newcase 26
+printf '%s\n' '{"reason":"quota 429","success":false,"provider":"opencode-x12"}' > "$CASE/runner/round-end.json"
+ck "alias provider marker -> relay" "$(run)" ""
+ck "helper recognizes alias x12" "$(extra)" "true"
+
+newcase 27
+printf '%s\n' '{"reason":"quota 429","success":false,"provider":"opencode","source":"quota-429-fallback"}' > "$CASE/runner/round-end.json"
+ck "canonical provider round-end quota -> quota" "$(run)" "quota"
+ck "helper keeps canonical provider false" "$(extra)" "false"
+
+newcase 28
+printf '%s\n' '{"reason":"dead-loop trip: provider.free-limit","success":false,"provider":" opencode-x4 "}' > "$CASE/runner/round-end.json"
+ck "trimmed alias provider -> relay" "$(run)" ""
+ck "helper trims provider whitespace" "$(extra)" "true"
+
+newcase 29
+printf '%s\n' '{"reason":"quota 429","success":false,"provider":"opencode-x"}' > "$CASE/runner/round-end.json"
+ck "non-numeric alias stays canonical fallback" "$(run)" "quota"
+ck "helper rejects malformed alias" "$(extra)" "false"
+
+newcase 30
+printf '%s\n' '{"reason":"dead-loop trip: FreeUsageLimitError quota 429","success":false}' > "$CASE/runner/round-end.json"
+ck "legacy marker without metadata keeps quota wording" "$(run)" "quota"
+ck "helper legacy marker is false" "$(extra)" "false"
+
+newcase 31
+printf '%s\n' '{not json but quota 429 FreeUsageLimitError' > "$CASE/runner/round-end.json"
+ck "invalid JSON falls back to legacy word match" "$(run)" "quota"
+ck "helper invalid JSON is false" "$(extra)" "false"
+
+newcase 32
+printf '%s\n' 'quota 429 on 1.2.3.4' > "$CASE/egress/stop"
+printf '%s\n' '{"reason":"dead-loop trip: provider.free-limit","success":false,"provider":"opencode-x3"}' > "$CASE/runner/round-end.json"
+ck "stop quota still wins over extra-exit round-end" "$(run)" "quota"
+
+newcase 33
+printf '%s\n' '{"reason":"quota 429","success":false,"provider":"opencode-x3a"}' > "$CASE/runner/round-end.json"
+ck "alias-like suffix rejected (still canonical)" "$(run)" "quota"
+ck "helper rejects alias-like suffix" "$(extra)" "false"
+
+ck "helper missing file is false" "$(extra "$TD/nope/round-end.json")" "false"
+
+newcase 34
+printf '%s\n' '[1,2,3]' > "$CASE/runner/round-end.json"
+ck "helper non-object JSON is false" "$(extra)" "false"
+
 ck "missing dirs do not crash" "$(hot_switch_reason_for "$TD/nope" "$TD/nope2")" ""
 
 echo

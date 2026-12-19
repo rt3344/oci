@@ -36,6 +36,23 @@ hot_switch_request_reason() {
   esac
 }
 
+# R3964: round-end.json written by auto-continue carries structured provenance
+# (provider/source; extraExit=true for `opencode-xN` extra lanes). A 429/free-limit
+# error on an extra exit is that lane's own limit, not canonical quota evidence:
+# it must take the relay path, not a canonical quota hot switch/card/probe.
+# Legacy markers without structured fields (or unreadable/invalid JSON) return
+# false so the old word-match semantics stay unchanged.
+hot_switch_round_end_is_extra_exit() {
+  local file="${1:-}" extra provider
+  [ -n "$file" ] && [ -f "$file" ] || return 1
+  extra=$(jq -r 'if (.extraExit == true) then "true" else "false" end' "$file" 2>/dev/null) || return 1
+  [ "$extra" = "true" ] && return 0
+  provider=$(jq -r '(.provider // "") | tostring' "$file" 2>/dev/null) || return 1
+  provider="${provider#"${provider%%[![:space:]]*}"}"
+  provider="${provider%"${provider##*[![:space:]]}"}"
+  [[ "$provider" =~ ^opencode-x[0-9]+$ ]]
+}
+
 hot_switch_reason_for() {
   local egress_dir="${1:-}" runner_temp="${2:-}"
 
@@ -71,10 +88,17 @@ hot_switch_reason_for() {
   fi
 
   # (d) auto-continue's END-ROUND-CI marker (quota wording only).
-  if [ -n "$runner_temp" ] && [ -f "$runner_temp/round-end.json" ] \
-     && grep -qiE 'quota|free[- ]limit|FreeUsageLimitError|provider\.free-limit' "$runner_temp/round-end.json" 2>/dev/null; then
-    printf '%s' "quota"
-    return 0
+  # R3964: structured provider/extraExit on an extra exit (opencode-xN) is NOT
+  # canonical quota evidence; leave it to the relay path.
+  if [ -n "$runner_temp" ] && [ -f "$runner_temp/round-end.json" ]; then
+    if hot_switch_round_end_is_extra_exit "$runner_temp/round-end.json"; then
+      printf '%s' ""
+      return 0
+    fi
+    if grep -qiE 'quota|free[- ]limit|FreeUsageLimitError|provider\.free-limit' "$runner_temp/round-end.json" 2>/dev/null; then
+      printf '%s' "quota"
+      return 0
+    fi
   fi
 
   # No in-run switch reason: let the workflow relay a fresh run.
