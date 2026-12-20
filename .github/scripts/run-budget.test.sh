@@ -475,6 +475,96 @@ reset_case
 out=$(run_rb bogus 2>&1); rc=$?
 ck "unknown command exits usage error" "$([ "$rc" -ne 0 ] && echo 0 || echo 1)"
 
+# --- R3975: shared round-end reason helper (notify + budget stop cards) -----
+RH="$HERE/round-end-reason.sh"
+ck "R3975: round-end-reason.sh exists, is executable and passes bash -n" \
+  "$([ -f "$RH" ] && [ -x "$RH" ] && bash -n "$RH" 2>/dev/null && echo 0 || echo 1)"
+rer() { env -i PATH="$PATH" "$@" bash "$RH"; }
+quota_check() {
+  env -i PATH="$PATH" bash -c '. "$1"; shift; if round_end_is_quota_round "$1" "$2" "$3"; then printf true; else printf false; fi' \
+    _ "$RH" "$1" "$2" "$3"
+}
+reset_fields() {
+  env -i PATH="$PATH" bash -c '. "$1"; shift; round_end_reset_fields "$1" "$2" "$3" "$4"' \
+    _ "$RH" "$1" "$2" "$3" "$4"
+}
+
+eq "R3975: success reason" "$(rer RER_OUTCOME=success)" "opencode 正常结束"
+eq "R3975: failure reason" "$(rer RER_OUTCOME=failure)" "opencode 失败（按失败计数）"
+eq "R3975: healthy-turn failure reason" \
+  "$(rer RER_OUTCOME=failure RER_HEALTHY_FAILURE=true)" \
+  "opencode 异常结束（有健康回合，失败计数已复位）"
+eq "R3975: silent exit reason" \
+  "$(rer RER_OUTCOME=success RER_SILENT_EXIT=true)" \
+  "opencode 退出但本轮无健康回合（按失败计数）"
+eq "R3975: clean recovery success reason" \
+  "$(rer RER_OUTCOME=success RER_RECOVERY_RUN=true)" \
+  "干净恢复结束（本轮未保存）；下一轮恢复正常循环"
+eq "R3975: watcher reason" \
+  "$(rer RER_WATCHER=true RER_WATCHER_REASON='idle timeout: no active bot session')" \
+  "watcher：idle timeout: no active bot session"
+eq "R3975: watcher reason missing default" \
+  "$(rer RER_WATCHER=true)" "watcher：watcher 结束本轮（未提供原因）"
+eq "R3975: healthy quota round reason with reset hint" \
+  "$(rer RER_WATCHER=true RER_QUOTA_ROUND=true RER_RESET_HINT='2026-12-21 00:00 CST')" \
+  "配额 429（免费额度耗尽） · 预计 2026-12-21 00:00 CST 重置"
+eq "R3975: egress retry reason keeps attempt count and reset hint" \
+  "$(rer RER_EGRESS_RETRY=true RER_EGRESS_N=2 RER_RESET_HINT='2026-12-21 00:00 CST')" \
+  "配额 429（免费额度耗尽）· 第 2 次 · 预计 2026-12-21 00:00 CST 重置"
+eq "R3975: egress retry wins over restore failure (priority preserved)" \
+  "$(rer RER_EGRESS_RETRY=true RER_EGRESS_N=1 RER_RESTORE_FAILED=true)" \
+  "配额 429（免费额度耗尽）· 第 1 次"
+eq "R3975: restore failure reason" \
+  "$(rer RER_OUTCOME=failure RER_RESTORE_FAILED=true)" \
+  "环境还原失败，已跳过 OpenCode"
+eq "R3975: select failure reason" \
+  "$(rer RER_OUTCOME=failure RER_SELECT_FAILED=true RER_SELECT_REASON='no candidate answered 200')" \
+  "出口选择失败：no candidate answered 200"
+eq "R3975: select failure default reason" \
+  "$(rer RER_OUTCOME=failure RER_SELECT_FAILED=true)" \
+  "出口选择失败：无候选出口"
+eq "R3975: unknown outcome fallback" \
+  "$(rer RER_OUTCOME=cancelled)" "opencode 结束（outcome=cancelled）"
+eq "R3975: prestart budget hold reason" \
+  "$(rer RER_OUTCOME=skipped RER_PRESTART_HOLD=true RER_BUDGET_ERROR=false)" \
+  "运行预算不足，启动前预留未通过（OpenCode 未运行）"
+eq "R3975: prestart budget error reason" \
+  "$(rer RER_OUTCOME=skipped RER_PRESTART_HOLD=true RER_BUDGET_ERROR=true)" \
+  "运行预算状态不可用，启动前预留未通过（OpenCode 未运行）"
+eq "R3975: prestart hold wins over other round-end markers" \
+  "$(rer RER_OUTCOME=success RER_RESTORE_FAILED=true RER_PRESTART_HOLD=true RER_BUDGET_ERROR=true)" \
+  "运行预算状态不可用，启动前预留未通过（OpenCode 未运行）"
+
+eq "R3975: quota classification rejects extra exit even with quota markers" \
+  "$(quota_check 'FreeUsageLimitError quota 429' true true)" "false"
+eq "R3975: quota classification accepts egress retry without watcher reason" \
+  "$(quota_check '' true false)" "true"
+eq "R3975: quota classification accepts watcher quota 429" \
+  "$(quota_check 'quota 429 rate limited' false false)" "true"
+eq "R3975: quota classification accepts free usage limit phrase" \
+  "$(quota_check 'provider free usage limit' false false)" "true"
+eq "R3975: quota classification rejects ordinary watcher stop" \
+  "$(quota_check 'idle timeout: no active bot session' false false)" "false"
+
+exp_epoch=$(TZ=Asia/Shanghai date -d '2026-01-01 00:00:00' +%s)
+exp_hint=$(TZ=Asia/Shanghai date -d "@$exp_epoch" '+%Y-%m-%d %H:%M %Z')
+rf=$(reset_fields "quota 429 retry_after=999 reset_at=2026-01-01 00:00:00" "" 1000000 Asia/Shanghai)
+eq "R3975: reset_at takes priority over retry_after" "$(field "$rf" reset_epoch)" "$exp_epoch"
+eq "R3975: reset_hint formatted in requested TZ" "$(field "$rf" reset_hint)" "$exp_hint"
+rf=$(reset_fields "quota 429 retry_after_s=3600" "" 1000000 UTC)
+eq "R3975: retry_after_s computed from passed now" "$(field "$rf" reset_epoch)" "1003600"
+eq "R3975: retry_after_s hint formatted in UTC" \
+  "$(field "$rf" reset_hint)" "$(TZ=UTC date -d @1003600 '+%Y-%m-%d %H:%M %Z')"
+printf '%s\n' \
+  'tg-bridge error retry_after_s=999' \
+  'FreeUsageLimitError retry_after_s=100' \
+  'quota 429 retry_after_s=200' > "$TD/errors-r3973.txt"
+rf=$(reset_fields "generic error" "$TD/errors-r3973.txt" 1000 UTC)
+eq "R3975: errors file uses last provider/quota retry hint" "$(field "$rf" reset_epoch)" "1200"
+rf=$(reset_fields "quota 429 retry_after_s=0" "" 1000 UTC)
+eq "R3975: zero retry_after yields no reset epoch" "$(field "$rf" reset_epoch)" ""
+eq "R3975: missing retry_after yields no reset hint" "$(field "$rf" reset_hint)" ""
+
 # --- workflow wiring: env defaults, sources and gates -----------------------
 ck "iterate.yml defines the five budget knobs with defaults 5400/10/120/5400/1800" \
   "$(grep -qF "CI_RUN_BUDGET_LIMIT_SECONDS: \${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS || '5400' }}" "$WF" \
@@ -488,12 +578,13 @@ ck "no old MIN_START/WINDOW/EARLY_START knob remains in workflows/helper" \
 ck "self-test is registered in iterate.yml with a wall-clock cap" \
   "$(grep -qF 'timeout 300 bash .github/scripts/run-budget.test.sh' "$WF" && echo 0 || echo 1)"
 
-python3 - "$WF" "$WD" "$RO" "$SG" <<'PY'
+python3 - "$WF" "$WD" "$RO" "$SG" "$RH" <<'PY'
 import re, sys
 wf = open(sys.argv[1], encoding='utf-8').read()
 wd = open(sys.argv[2], encoding='utf-8').read()
 ro = open(sys.argv[3], encoding='utf-8').read()
 sg = open(sys.argv[4], encoding='utf-8').read()
+rh = open(sys.argv[5], encoding='utf-8').read()
 checks = []
 
 ss = wf[wf.index('start_source:'):wf.index('concurrency:')]
@@ -660,6 +751,47 @@ checks.append(('run-opencode records start marker and finished interval',
                and 'opencode runtime: start=$OPENCODE_STARTED_AT' in ro))
 checks.append(('stale-run-guard replacement dispatch marks start_source=auto',
                'gh workflow run iterate.yml -f start_source=auto --ref main' in sg))
+
+# R3975: budget stop cards must show the round-end reason next to the budget
+# hold reason; real pauses keep priority and never get a budget card.
+round_step = wf[wf.index('- name: Notify round end'):wf.index('- name: Relay next run')]
+stop_step = wf[wf.index('- name: Notify loop stop'):wf.index('- name: Snapshot environment to sessions repository')]
+checks.append(('R3975: shared helper owns reason/quota/reset derivation for both cards',
+               wf.count('round-end-reason.sh') >= 2
+               and all(x in rh for x in ('round_end_is_quota_round()',
+                                         'round_end_reset_fields()',
+                                         'round_end_reason_for()'))
+               and '. "$helper"' in round_step and 'bash "$helper"' in round_step
+               and '. "$helper"' in stop_step and 'bash "$helper"' in stop_step
+               and 'round_end_is_quota_round "$watcher_reason" "$egress_retry" "$round_end_extra"' in round_step
+               and 'round_end_is_quota_round "$watcher_reason" "$egress_retry" "$round_end_extra"' in stop_step))
+checks.append(('R3975: stop card receives full round-end inputs and prestart hold marker',
+               all(x in stop_step for x in (
+                   'R2651_WATCHER_REASON: ${{ steps.run_opencode.outputs.watcher_reason }}',
+                   'R2651_SILENT_EXIT: ${{ steps.failure_guard.outputs.silent_exit }}',
+                   'R2651_HEALTHY_FAILURE: ${{ steps.failure_guard.outputs.healthy_failure }}',
+                   'R2651_EGRESS_RETRY: ${{ steps.failure_guard.outputs.egress_retry }}',
+                   'R2651_BUDGET_PRESTART_HOLD: ${{ steps.failure_guard.outputs.budget_prestart_hold }}',
+                   'R2651_RECOVERY_RUN: ${{ github.event.inputs.recovery }}',
+                   'prestart_hold="${R2651_BUDGET_PRESTART_HOLD:-}"',
+                   'RER_PRESTART_HOLD="$prestart_hold"',
+                   'RER_BUDGET_ERROR="$budget_error"'))
+               and 'echo "budget_prestart_hold=true" >> "$GITHUB_OUTPUT"' in fg
+               and fg.count('budget_prestart_hold=true') == 1))
+checks.append(('R3975: budget stop card keeps budget 原因/title and appends 本轮结束原因',
+               'if [ "$budget_limit" = "true" ] && [ -n "$stop_round_reason" ]; then' in stop_step
+               and '原因：%s\\n本轮结束原因：%s\\nrun %s' in stop_step
+               and 'text=$(printf \'%s\\n原因：%s\\nrun %s\' "$title" "$reason" "${GITHUB_RUN_ID:-?}")' in stop_step
+               and 'stop_round_reason=""' in stop_step
+               and '⏳ 等待运行预算恢复' in stop_step
+               and '⚠ CI 运行预算暂不可用' in stop_step))
+gate = fg[fg.index('apply_budget_gate() {'):fg.index('emit_allow_relay() {')]
+checks.append(('R3975: budget card only when gate suppresses an allowed relay (real pauses win)',
+               'if [ "$budget_exhausted" = "true" ] && [ "$allow" = "true" ]; then' in gate
+               and 'budget_limit=true' in gate and 'allow=false' in gate
+               and 'if [ "$budget_limit" = "true" ]; then' in stop_step
+               and stop_step.index('if [ "$budget_limit" = "true" ] && [ -n "$stop_round_reason" ]; then')
+                   > stop_step.index('stop_round_reason=""')))
 
 for name, cond in checks:
     print(('PASS' if cond else 'FAIL') + '  ' + name)

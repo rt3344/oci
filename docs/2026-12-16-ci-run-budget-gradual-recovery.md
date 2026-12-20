@@ -123,8 +123,16 @@ CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github
   `budget_resume_at/next_at`；停止卡标题为「⏳ 等待运行预算恢复」（状态
   不可用时「⚠ CI 运行预算暂不可用」），正文说明自动续跑需剩余运行预算
   至少恢复 90 分钟（每 10 秒恢复 1 秒）并给出预计时间。
+- R3975：预算停止卡在保留上述预算 `原因：` 行的同时，紧接着标注
+  `本轮结束原因：...`（仅 `budget_limit=true` 的预算卡）。原因由共享纯
+  helper `scripts/round-end-reason.sh` 推导，与「Notify round end」卡的
+  `原因：` 同源（opencode 正常结束/失败/有健康回合的异常结束/silent exit/
+  干净恢复结束/watcher/配额 429/环境还原失败/出口选择失败），避免两张卡
+  口径漂移。启动前 `reserve` 被拒或账本状态不可用时 OpenCode 从未运行，
+  标注为「启动前预留未通过（OpenCode 未运行）」，不误报为普通 skipped 轮。
 - 真实暂停原因（空闲超时、连续 3 次失败、运营者暂停）与
-  `CI_LOOP_PAUSED=true` 保持优先，不会被预算卡覆盖。
+  `CI_LOOP_PAUSED=true` 保持优先，不会被预算卡覆盖（`budget_limit` 只在
+  `allow=true` 被预算闸抑制时置位）。
 - `watchdog.yml` 每 10 分钟检查：普通自动派发使用 `--mode auto`
   （需攒满 90m）并派发 `start_source=auto`；检测到主 Bot `/start` 时
   使用 `--mode user`（需至少 30m）并派发 `start_source=user`。预算不足
@@ -178,6 +186,9 @@ CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github
   旧区间剪枝、损坏/超长区间与 API 失败 fail-closed；
 - `iterate.yml` 的 `OPENCODE_END_T0` 边界顺序、`watchdog.yml` 双模式
   预算门、`run-opencode.sh` 运行区间记录与 `stale-run-guard.sh` 来源标记；
+- R3975：`round-end-reason.sh` 各结束原因/无健康回合/干净恢复/watcher/
+  配额 429/reset hint/启动前 hold 动态判定，以及停止卡预算行 + `本轮结束
+  原因：` 渲染、env 接线和真实暂停不误标；
 - 测试登记与超时限制由 `test-registry.test.sh` 检查。
 
 `runtime-deadline.test.sh` 覆盖 6h 硬上限、job 起点锚定、热切换闸，

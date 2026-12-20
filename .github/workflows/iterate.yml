@@ -1225,6 +1225,7 @@ jobs:
             budget_resume_at="$budget_next_at"
             budget_error_flag="$budget_error"
             allow=false
+            echo "budget_prestart_hold=true" >> "$GITHUB_OUTPUT"
             echo "::notice::run budget unavailable before start; holding the relay without touching failure streaks"
             emit_allow_relay
             exit 0
@@ -1722,7 +1723,7 @@ jobs:
           outcome="${R2651_RUN_OUTCOME:-}"
           recovery_run="${R2651_RECOVERY_RUN:-}"
           watcher="${R2651_WATCHER_STOP:-}"
-          reason="${R2651_WATCHER_REASON:-}"
+          watcher_reason="${R2651_WATCHER_REASON:-}"
           silent_exit="${R2651_SILENT_EXIT:-}"
           healthy_failure="${R2651_HEALTHY_FAILURE:-}"
           select_failed="${R2651_SELECT_FAILED:-}"
@@ -1731,30 +1732,13 @@ jobs:
           egress_retry="${R2651_EGRESS_RETRY:-}"
           egress_n="${R2651_EGRESS_N:-}"
           round_end_extra="${R2651_ROUND_END_EXTRA_EXIT:-}"
-          # R2622: surface the provider reset window in the TG notice. The
-          # watcher / gateway preflight stop reason carries retry_after=N (and
-          # usually an absolute reset_at=); auto-continue errors carry
-          # retry_after_s=N. Prefer the absolute reset_at: recomputing
-          # now+retry_after drifts by the minutes between the 429 and this step.
-          retry_after_s=""
-          if printf '%s' "$reason" | grep -qE 'retry_after(_s)?=[0-9]+'; then
-            retry_after_s=$(printf '%s' "$reason" | sed -nE 's/.*retry_after(_s)?=([0-9]+).*/\2/p' | head -1)
-          elif [ -s "$RUNNER_TEMP/opencode-errors.txt" ]; then
-            # R2630: prefer the provider/quota line, and take the LAST hint. The
-            # old head -1 could pick a tg-bridge or stale-session value.
-            retry_after_s=$(grep -aiE 'FreeUsageLimit|free usage limit|provider\.free-limit|quota' "$RUNNER_TEMP/opencode-errors.txt" 2>/dev/null \
-              | grep -aoE 'retry_after(_s)?=[0-9]+' | tail -1 | grep -oE '[0-9]+' || true)
-          fi
-          reset_epoch=""
-          reset_at_raw=$(printf '%s' "$reason" \
-            | sed -nE 's/.*reset_at=([0-9]{4}-[0-9]{2}-[0-9]{2})[ T]([0-9]{2}:[0-9]{2}:[0-9]{2}).*/\1 \2/p' \
-            | head -1)
-          if [ -n "$reset_at_raw" ]; then
-            reset_epoch=$(TZ="${TG_TZ:-Asia/Shanghai}" date -d "$reset_at_raw" +%s 2>/dev/null || true)
-          fi
-          if [ -z "$reset_epoch" ] && [ -n "$retry_after_s" ] && [ "$retry_after_s" -gt 0 ] 2>/dev/null; then
-            reset_epoch=$(( $(date +%s) + retry_after_s ))
-          fi
+          # R3975: shared helper owns the round-end reason wording/reset parsing
+          # so the budget stop card (`本轮结束原因：`) cannot drift from this card.
+          helper="$GITHUB_WORKSPACE/.github/scripts/round-end-reason.sh"
+          . "$helper"
+          reset_fields=$(round_end_reset_fields "$watcher_reason" "$RUNNER_TEMP/opencode-errors.txt" "$(date +%s)" "${TG_TZ:-Asia/Shanghai}")
+          reset_epoch=$(printf '%s\n' "$reset_fields" | sed -n 's/^reset_epoch=//p' | tail -1)
+          reset_hint=$(printf '%s\n' "$reset_fields" | sed -n 's/^reset_hint=//p' | tail -1)
           # R2864 (operator: "改为直接发卡"): every quota round must send a NEW
           # Telegram card. R2840 edited the first card in place, but Telegram
           # edits do not push a notification, so the operator only saw the first
@@ -1763,12 +1747,7 @@ jobs:
           # R2888 (operator: "删除所有同一额度窗口第 n 轮 提示"): the round
           # count label is removed; only the stable reset time remains.
           quota_round=false
-          # R3964: an extra-exit (opencode-xN) round-end marker is not canonical
-          # quota; never label its card "quota 429" even if the error name says
-          # FreeUsageLimitError.
-          if [ "$round_end_extra" != "true" ] \
-             && { [ "$egress_retry" = "true" ] \
-                  || printf '%s' "$reason" | grep -qaiE 'quota 429|FreeUsageLimit|free usage limit'; }; then
+          if round_end_is_quota_round "$watcher_reason" "$egress_retry" "$round_end_extra"; then
             quota_round=true
           fi
           card_window_reset=""
@@ -1788,13 +1767,6 @@ jobs:
             fi
             [ -n "$card_window_reset" ] || card_window_reset="$reset_epoch"
           fi
-          reset_hint=""
-          if [ -n "$reset_epoch" ]; then
-            # R2685: the TG round-end notice uses the same Asia/Shanghai
-            # region as the bridge cards; a bare UTC hint was the remaining
-            # mixed-timezone display.
-            reset_hint=$(TZ="${TG_TZ:-Asia/Shanghai}" date -d "@$reset_epoch" '+%Y-%m-%d %H:%M %Z' 2>/dev/null || true)
-          fi
           # R2630 (operator: "CI本轮结束的信息有时候不发送"): every relayed round
           # must send a Telegram notice. R2596 throttled egress retries to
           # 1/3/6/12/24/48 and skipped retries #2/#4/#5/... entirely, which is
@@ -1803,35 +1775,23 @@ jobs:
           # R2734 (operator: "进一步精简提示，现在很多废话"): the title already
           # says the round is being relayed, so reasons no longer repeat it. Keep
           # only the cause and the counts that change what the operator would do.
-          if [ "$egress_retry" = "true" ]; then
-            # R2620: every quota 429 ends its round. Do not claim the bucket is
-            # keyed by exit IP: fresh runner IPs still hit the same wall.
-            reason="配额 429（免费额度耗尽）· 第 ${egress_n} 次${reset_hint:+ · 预计 ${reset_hint} 重置}"
-          elif [ "$restore_failed" = "true" ]; then
-            reason="环境还原失败，已跳过 OpenCode"
-          elif [ "$select_failed" = "true" ]; then
-            reason="出口选择失败：${select_reason:-无候选出口}"
-          elif [ "$watcher" = "true" ] && [ "$quota_round" = "true" ]; then
-            # Healthy quota rounds reach here with egress_retry empty (R2655:
-            # >=10 healthy turns is not egress-only). Show the same friendly
-            # cause as the egress-only branch instead of raw watcher prose.
-            reason="配额 429（免费额度耗尽）${reset_hint:+ · 预计 ${reset_hint} 重置}"
-          elif [ "$watcher" = "true" ]; then
-            [ -n "$reason" ] || reason="watcher 结束本轮（未提供原因）"
-            reason="watcher：${reason}"
-          elif [ "$outcome" = "success" ] && [ "$silent_exit" = "true" ]; then
-            reason="opencode 退出但本轮无健康回合（按失败计数）"
-          elif [ "$recovery_run" = "true" ] && [ "$outcome" = "success" ]; then
-            reason="干净恢复结束（本轮未保存）；下一轮恢复正常循环"
-          elif [ "$outcome" = "success" ]; then
-            reason="opencode 正常结束"
-          elif [ "$outcome" = "failure" ] && [ "$healthy_failure" = "true" ]; then
-            reason="opencode 异常结束（有健康回合，失败计数已复位）"
-          elif [ "$outcome" = "failure" ]; then
-            reason="opencode 失败（按失败计数）"
-          else
-            reason="opencode 结束（outcome=${outcome:-unknown}）"
-          fi
+          reason=$(env -i PATH="$PATH" \
+            RER_OUTCOME="$outcome" \
+            RER_WATCHER="$watcher" \
+            RER_WATCHER_REASON="$watcher_reason" \
+            RER_SILENT_EXIT="$silent_exit" \
+            RER_HEALTHY_FAILURE="$healthy_failure" \
+            RER_EGRESS_RETRY="$egress_retry" \
+            RER_EGRESS_N="$egress_n" \
+            RER_RESET_HINT="$reset_hint" \
+            RER_RESTORE_FAILED="$restore_failed" \
+            RER_SELECT_FAILED="$select_failed" \
+            RER_SELECT_REASON="$select_reason" \
+            RER_QUOTA_ROUND="$quota_round" \
+            RER_RECOVERY_RUN="$recovery_run" \
+            RER_PRESTART_HOLD=false \
+            RER_BUDGET_ERROR=false \
+            bash "$helper")
           streak=$(gh variable get CI_FAIL_STREAK --repo "$repo" 2>/dev/null || echo "?")
           # R2700: quota rounds display the egress valve count (CI_EGRESS_STREAK),
           # not CI_429_STREAK — the latter resets to 0 on every session rollover.
@@ -2113,6 +2073,9 @@ jobs:
           R2651_RUN_OUTCOME: ${{ steps.run_opencode.outcome }}
           R2651_RELAY_OUTCOME: ${{ steps.relay.outcome }}
           R2651_WATCHER_STOP: ${{ steps.run_opencode.outputs.watcher_stop }}
+          R2651_WATCHER_REASON: ${{ steps.run_opencode.outputs.watcher_reason }}
+          R2651_SILENT_EXIT: ${{ steps.failure_guard.outputs.silent_exit }}
+          R2651_HEALTHY_FAILURE: ${{ steps.failure_guard.outputs.healthy_failure }}
           R2651_SELECT_FAILED: ${{ steps.failure_guard.outputs.select_failed }}
           R2651_SELECT_REASON: ${{ steps.select_egress.outputs.reason }}
           R2651_RESTORE_FAILED: ${{ steps.failure_guard.outputs.restore_failed }}
@@ -2121,9 +2084,12 @@ jobs:
           R2651_BUDGET_LIMIT: ${{ steps.failure_guard.outputs.budget_limit }}
           R2651_BUDGET_RESUME_AT: ${{ steps.failure_guard.outputs.budget_resume_at }}
           R2651_BUDGET_ERROR: ${{ steps.failure_guard.outputs.budget_error }}
+          R2651_BUDGET_PRESTART_HOLD: ${{ steps.failure_guard.outputs.budget_prestart_hold }}
+          R2651_EGRESS_RETRY: ${{ steps.failure_guard.outputs.egress_retry }}
           R2651_EGRESS_N: ${{ steps.failure_guard.outputs.egress_retry_count }}
           R2651_QUOTA_EVIDENCE: ${{ steps.failure_guard.outputs.quota_evidence }}
           R2651_ROUND_END_EXTRA_EXIT: ${{ steps.run_opencode.outputs.round_end_extra_exit }}
+          R2651_RECOVERY_RUN: ${{ github.event.inputs.recovery }}
           R2651_RECOVERY_DISPATCHED: ${{ steps.failure_guard.outputs.recovery_dispatched }}
           R2651_EXIT_CODE: ${{ steps.run_opencode.outputs.exit_code }}
           R2651_CANCELLED_SUCCESSOR: ${{ steps.failure_guard.outputs.cancelled_successor }}
@@ -2144,8 +2110,14 @@ jobs:
           budget_limit="${R2651_BUDGET_LIMIT:-}"
           budget_resume_at="${R2651_BUDGET_RESUME_AT:-}"
           budget_error="${R2651_BUDGET_ERROR:-}"
+          prestart_hold="${R2651_BUDGET_PRESTART_HOLD:-}"
+          egress_retry="${R2651_EGRESS_RETRY:-}"
           egress_n="${R2651_EGRESS_N:-}"
           round_end_extra="${R2651_ROUND_END_EXTRA_EXIT:-}"
+          watcher_reason="${R2651_WATCHER_REASON:-}"
+          silent_exit="${R2651_SILENT_EXIT:-}"
+          healthy_failure="${R2651_HEALTHY_FAILURE:-}"
+          recovery_run="${R2651_RECOVERY_RUN:-}"
           streak=$(gh variable get CI_FAIL_STREAK --repo "$repo" 2>/dev/null || echo "?")
           if [ "$quota_round_limit" = "true" ]; then
             # R2700: 卡片同时显示两个计数器——阀门计数（额度轮）与换会话计数；
@@ -2230,6 +2202,39 @@ jobs:
           elif [ "$paused" = "true" ]; then
             reason="已暂停（relay 让路）"
           fi
+          # R3975: the budget hold overwrites `原因：` with the recovery hint,
+          # which used to hide why the round actually ended. Keep that line and
+          # add the shared round-end reason (`本轮结束原因：`) for budget cards
+          # only; real pauses (allow=false) never set budget_limit and keep the
+          # unchanged non-budget card.
+          helper="$GITHUB_WORKSPACE/.github/scripts/round-end-reason.sh"
+          . "$helper"
+          quota_round=false
+          if round_end_is_quota_round "$watcher_reason" "$egress_retry" "$round_end_extra"; then
+            quota_round=true
+          fi
+          stop_round_reason=""
+          if [ "$budget_limit" = "true" ]; then
+            stop_reset_fields=$(round_end_reset_fields "$watcher_reason" "$RUNNER_TEMP/opencode-errors.txt" "$(date +%s)" "${TG_TZ:-Asia/Shanghai}")
+            stop_reset_hint=$(printf '%s\n' "$stop_reset_fields" | sed -n 's/^reset_hint=//p' | tail -1)
+            stop_round_reason=$(env -i PATH="$PATH" \
+              RER_OUTCOME="$outcome" \
+              RER_WATCHER="$watcher" \
+              RER_WATCHER_REASON="$watcher_reason" \
+              RER_SILENT_EXIT="$silent_exit" \
+              RER_HEALTHY_FAILURE="$healthy_failure" \
+              RER_EGRESS_RETRY="$egress_retry" \
+              RER_EGRESS_N="$egress_n" \
+              RER_RESET_HINT="$stop_reset_hint" \
+              RER_RESTORE_FAILED="$restore_failed" \
+              RER_SELECT_FAILED="$select_failed" \
+              RER_SELECT_REASON="$select_reason" \
+              RER_QUOTA_ROUND="$quota_round" \
+              RER_RECOVERY_RUN="$recovery_run" \
+              RER_PRESTART_HOLD="$prestart_hold" \
+              RER_BUDGET_ERROR="$budget_error" \
+              bash "$helper")
+          fi
           # R2740: stop card = cause + run; only a failure adds exit + streak.
           # relay= is gone: relay failure/no-relay is already in the reason.
           meta=""
@@ -2247,7 +2252,11 @@ jobs:
               title="⏳ 等待运行预算恢复"
             fi
           fi
-          text=$(printf '%s\n原因：%s\nrun %s' "$title" "$reason" "${GITHUB_RUN_ID:-?}")
+          if [ "$budget_limit" = "true" ] && [ -n "$stop_round_reason" ]; then
+            text=$(printf '%s\n原因：%s\n本轮结束原因：%s\nrun %s' "$title" "$reason" "$stop_round_reason" "${GITHUB_RUN_ID:-?}")
+          else
+            text=$(printf '%s\n原因：%s\nrun %s' "$title" "$reason" "${GITHUB_RUN_ID:-?}")
+          fi
           [ -n "$meta" ] && text=$(printf '%s\n%s' "$text" "$meta")
           if [ -n "$err_line" ]; then
             text=$(printf '%s\n最后错误：%s' "$text" "$err_line")
