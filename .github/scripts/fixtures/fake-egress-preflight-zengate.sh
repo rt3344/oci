@@ -6,6 +6,7 @@
 #   ZG_ARGS              dump argv, one per line
 #   MOCK_LOG             append START <ns> <target> slot=<probe dir basename>
 #   MOCK_SLEEP           sleep before answering
+#   MOCK_SLEEPS          TSV <target> <sleep>; per-target sleep overrides MOCK_SLEEP
 #   MOCK_RESULTS         TSV <target> <code> <reason> <egress>; overrides FAKE_*
 #   FAKE_CODE/FAKE_REASON  default answer (200 / ok)
 #   FAKE_RA              write retry_after=<v> into EGRESS_PREFLIGHT_META
@@ -26,6 +27,10 @@ if [ -n "${MOCK_LOG:-}" ]; then
   printf 'START\t%s\t%s\tslot=%s\n' "$(date +%s%N)" "$target" "${slot##*/}" >> "$MOCK_LOG"
 fi
 
+if [ -n "${MOCK_SLEEPS:-}" ]; then
+  _sleep_override=$(awk -F'\t' -v t="$target" '$1==t{print $2; exit}' "$MOCK_SLEEPS" 2>/dev/null || true)
+  [ -n "$_sleep_override" ] && MOCK_SLEEP="$_sleep_override"
+fi
 if [ -n "${MOCK_SLEEP:-}" ]; then
   sleep "$MOCK_SLEEP"
 fi

@@ -24,7 +24,11 @@ cp "$HERE/egress-rotate.sh" "$TD/scripts/egress-rotate.sh"
 cat >> "$TD/scripts/egress-lib.sh" <<'EOS'
 
 # R3558 test stubs
-egress_trace_stable() { printf '%s\n' "${MOCK_STABLE_IP:-203.0.113.9}"; return 0; }
+egress_trace_stable() {
+  [ -n "${MOCK_TRACE_LOG:-}" ] && printf '%s\n' "${EGRESS_TRACE_TIMEOUT:-}" >> "$MOCK_TRACE_LOG"
+  printf '%s\n' "${MOCK_STABLE_IP:-203.0.113.9}"
+  return 0
+}
 egress_trace_direct() { printf '%s\n' "198.51.100.7"; }
 EOS
 
@@ -200,6 +204,152 @@ bash "$TD/scripts/egress-rotate.sh" --reason manual > "$LG/lane-out.log" 2>&1
 rcl=$?
 [ "$rcl" -eq 0 ] && [ "$(jq -r '.upstream' "$STATEL2")" = "relay:10.0.0.3:443" ]
 ck "R3876: lane 自身轮换不受 canonical 过滤影响" $?
+
+
+# ── R3968: bounded batch wait, slow head does not block fast tail ──────────
+RS="$TD/r3968"
+mkdir -p "$RS/egress" "$RS/home/.config/opencode"
+printf 'relay\t10.0.0.9:443\tprev\n' > "$RS/egress/candidates.tsv"
+printf '{"kind":"relay","upstream":"relay:10.0.0.9:443","egress_ip":"198.51.100.7","direct_ip":"198.51.100.7"}\n' > "$RS/state.json"
+printf 'relay\t10.0.1.1:443\tproxy-list\nrelay\t10.0.1.2:443\tproxy-list\n' > "$RS/egress/candidates.tsv"
+printf '10.0.1.1:443\t200\tok\t203.0.113.11\n10.0.1.2:443\t200\tok\t203.0.113.12\n' > "$RS/results.tsv"
+printf '10.0.1.1:443\t5\n10.0.1.2:443\t0.1\n' > "$RS/sleeps.tsv"
+t0=$(date +%s%N)
+HOME="$RS/home" \
+EGRESS_STATE_DIR="$RS/egress" \
+EGRESS_STATE_FILE="$RS/state.json" \
+EGRESS_CANDIDATES_FILE="$RS/egress/candidates.tsv" \
+EGRESS_BLACKLIST="$RS/home/egress-blacklist.json" \
+EGRESS_PROBE_MODEL=mock \
+EGRESS_HOT_SWITCH_PREFLIGHT_MODE=zengate \
+EGRESS_ROTATE_PARALLEL=2 \
+EGRESS_ROTATE_BUDGET_S=4 \
+EGRESS_ROTATE_GRACE_MS=300 \
+MOCK_RESULTS="$RS/results.tsv" \
+MOCK_SLEEP=5 \
+MOCK_SLEEPS="$RS/sleeps.tsv" \
+MOCK_LOG="$RS/probe.log" \
+bash "$TD/scripts/egress-rotate.sh" --reason manual > "$RS/out.log" 2>&1
+rcf=$?
+t1=$(date +%s%N)
+msf=$(( (t1 - t0) / 1000000 ))
+[ "$rcf" -eq 0 ] && [ "$(jq -r '.upstream' "$RS/state.json")" = "relay:10.0.1.2:443" ]
+ck "R3968: slow head candidate does not block a fast usable tail candidate" $?
+[ "$msf" -lt 2000 ]
+ck "R3968: fast tail wins after the grace window (${msf}ms < 2000ms)" $?
+grep -Fq 'stopped slow probe after winner target=10.0.1.1:443' "$RS/out.log"
+ck "R3968: slow probe is stopped after the winner grace window" $?
+if ls "$RS/egress"/rotate-preflight.* >/dev/null 2>&1; then
+  ck "R3968: stopped probes leave no rotate-preflight temp files" 1
+else
+  ck "R3968: stopped probes leave no rotate-preflight temp files" 0
+fi
+sleep 0.1
+if pgrep -f "$TD/scripts/egress-preflight-zengate.sh 10.0.1.1:443" >/dev/null 2>&1; then
+  ck "R3968: stopped slow probe descendants are reaped" 1
+else
+  ck "R3968: stopped slow probe descendants are reaped" 0
+fi
+
+# ── R3968: hard total budget kills hung candidates and preserves state ──────
+RH="$TD/r3968-hung"
+mkdir -p "$RH/egress" "$RH/home/.config/opencode"
+printf 'relay\t10.0.2.1:443\tproxy-list\nrelay\t10.0.2.2:443\tproxy-list\n' > "$RH/egress/candidates.tsv"
+printf '{"kind":"relay","upstream":"relay:10.0.0.9:443","egress_ip":"198.51.100.7","direct_ip":"198.51.100.7"}\n' > "$RH/state.json"
+cp "$RH/state.json" "$RH/state.before"
+printf '10.0.2.1:443\t200\tok\t203.0.113.21\n10.0.2.2:443\t200\tok\t203.0.113.22\n' > "$RH/results.tsv"
+t0=$(date +%s%N)
+HOME="$RH/home" \
+EGRESS_STATE_DIR="$RH/egress" \
+EGRESS_STATE_FILE="$RH/state.json" \
+EGRESS_CANDIDATES_FILE="$RH/egress/candidates.tsv" \
+EGRESS_BLACKLIST="$RH/home/egress-blacklist.json" \
+EGRESS_PROBE_MODEL=mock \
+EGRESS_HOT_SWITCH_PREFLIGHT_MODE=zengate \
+EGRESS_ROTATE_PARALLEL=2 \
+EGRESS_ROTATE_BUDGET_S=1 \
+EGRESS_ROTATE_GRACE_MS=200 \
+MOCK_RESULTS="$RH/results.tsv" \
+MOCK_SLEEP=5 \
+MOCK_LOG="$RH/probe.log" \
+bash "$TD/scripts/egress-rotate.sh" --reason quota > "$RH/out.log" 2>&1
+rch=$?
+t1=$(date +%s%N)
+msh=$(( (t1 - t0) / 1000000 ))
+[ "$rch" -ne 0 ] && cmp -s "$RH/state.json" "$RH/state.before" \
+  && [ "$(head -n 1 "$RH/egress/upstream" 2>/dev/null || true)" != "relay:10.0.2.1:443" ]
+ck "R3968: hung batch fails closed without switching or corrupting state" $?
+[ "$msh" -lt 2500 ]
+ck "R3968: hung batch respects the rotation budget (${msh}ms < 2500ms)" $?
+grep -Fq 'rotation budget 1s exhausted' "$RH/out.log"
+ck "R3968: budget exhaustion is logged" $?
+if ls "$RH/egress"/rotate-preflight.* >/dev/null 2>&1; then
+  ck "R3968: budget stop removes rotate-preflight temp files" 1
+else
+  ck "R3968: budget stop removes rotate-preflight temp files" 0
+fi
+
+# ── R3968: stability trace timeout is capped by remaining budget ────────────
+RT="$TD/r3968-trace"
+mkdir -p "$RT/egress" "$RT/home/.config/opencode"
+printf 'relay\t10.0.3.1:443\tproxy-list\n' > "$RT/egress/candidates.tsv"
+printf '{"kind":"relay","upstream":"relay:10.0.0.9:443","egress_ip":"198.51.100.7","direct_ip":"198.51.100.7"}\n' > "$RT/state.json"
+printf '10.0.3.1:443\t200\tok\t203.0.113.31\n' > "$RT/results.tsv"
+printf '10.0.3.1:443\t0.25\n' > "$RT/sleeps.tsv"
+t0=$(date +%s%N)
+HOME="$RT/home" \
+EGRESS_STATE_DIR="$RT/egress" \
+EGRESS_STATE_FILE="$RT/state.json" \
+EGRESS_CANDIDATES_FILE="$RT/egress/candidates.tsv" \
+EGRESS_BLACKLIST="$RT/home/egress-blacklist.json" \
+EGRESS_PROBE_MODEL=mock \
+EGRESS_HOT_SWITCH_PREFLIGHT_MODE=zengate \
+EGRESS_ROTATE_PARALLEL=1 \
+EGRESS_ROTATE_BUDGET_S=1 \
+EGRESS_ROTATE_GRACE_MS=100 \
+EGRESS_TRACE_TIMEOUT=6 \
+MOCK_TRACE_LOG="$RT/trace.log" \
+MOCK_RESULTS="$RT/results.tsv" \
+MOCK_SLEEP=5 \
+MOCK_SLEEPS="$RT/sleeps.tsv" \
+MOCK_LOG="$RT/probe.log" \
+bash "$TD/scripts/egress-rotate.sh" --reason manual > "$RT/out.log" 2>&1
+rct=$?
+t1=$(date +%s%N)
+mst=$(( (t1 - t0) / 1000000 ))
+[ "$rct" -eq 0 ]
+ck "R3968: trace succeeds inside the remaining rotation budget" $?
+logged_tmo=$(head -n 1 "$RT/trace.log" 2>/dev/null || echo "")
+[ -n "$logged_tmo" ] && awk -v t="$logged_tmo" 'BEGIN { exit !(t > 0 && t < 1.0) }'
+ck "R3968: stability trace timeout capped by remaining budget (${logged_tmo:-missing}s < 1.0s)" $?
+[ "$mst" -lt 2000 ]
+ck "R3968: rotation with capped trace stays bounded (${mst}ms < 2000ms)" $?
+
+# ── R3968: manual rotate also skips slot-local quota-blocked candidates ─────
+RQ="$TD/r3968-quota"
+mkdir -p "$RQ/egress/slots/1" "$RQ/home/.config/opencode"
+printf 'relay\t10.0.4.1:443\tproxy-list\nrelay\t10.0.4.2:443\tproxy-list\n' > "$RQ/egress/slots/1/candidates.tsv"
+printf 'relay:10.0.4.1:443\n' > "$RQ/egress/slots/1/quota-blocked.txt"
+printf '{"kind":"relay","upstream":"relay:10.0.0.9:443","egress_ip":"198.51.100.7","direct_ip":"198.51.100.7"}\n' > "$RQ/state.json"
+printf '10.0.4.1:443\t200\tok\t203.0.113.41\n10.0.4.2:443\t200\tok\t203.0.113.42\n' > "$RQ/results.tsv"
+HOME="$RQ/home" \
+EGRESS_STATE_DIR="$RQ/egress/slots/1" \
+EGRESS_STATE_FILE="$RQ/state.json" \
+EGRESS_CANDIDATES_FILE="$RQ/egress/slots/1/candidates.tsv" \
+EGRESS_BLACKLIST="$RQ/home/egress-blacklist.json" \
+EGRESS_PROBE_MODEL=mock \
+EGRESS_HOT_SWITCH_PREFLIGHT_MODE=zengate \
+EGRESS_ROTATE_PARALLEL=1 \
+EGRESS_EXTRA_ROTATE=1 \
+MOCK_RESULTS="$RQ/results.tsv" \
+MOCK_SLEEP=0.05 \
+MOCK_LOG="$RQ/probe.log" \
+bash "$TD/scripts/egress-rotate.sh" --reason manual > "$RQ/out.log" 2>&1
+rcq=$?
+[ "$rcq" -eq 0 ] && [ "$(jq -r '.upstream' "$RQ/state.json")" = "relay:10.0.4.2:443" ]
+ck "R3968: manual slot rotate skips slot-local quota-blocked candidates" $?
+grep -Fq 'skip quota-limited relay:10.0.4.1:443' "$RQ/out.log"
+ck "R3968: slot-local quota skip is logged" $?
 
 echo
 testlib_finish "egress-rotate-batch"

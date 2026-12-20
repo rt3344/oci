@@ -114,9 +114,16 @@ awk -F'\t' -v used_file="$USED_FILE" '
 # R3789: when rotating, do not immediately pick another relay that the run has
 # already marked quota-blocked. Provisioning keeps the old behavior (the run's
 # list is about the canonical egress; the slot may still get a fresh chance).
-if [ "${EGRESS_EXTRA_ROTATE:-0}" = "1" ] && [ -s "$EGRESS_STATE_DIR/quota-blocked.txt" ]; then
-  awk -F'\t' -v qf="$EGRESS_STATE_DIR/quota-blocked.txt" '
-    BEGIN { while ((getline line < qf) > 0) q[line]=1 }
+# R3968: egress-rotate runs with EGRESS_STATE_DIR pointing at the slot dir, so
+# quota failures from an earlier rotate attempt land in the slot-local list.
+# Merge both the root (canonical/run) and slot-local quota lists here; the old
+# code only read the root list and re-probed the same dead candidates forever.
+if [ "${EGRESS_EXTRA_ROTATE:-0}" = "1" ] && { [ -s "$EGRESS_STATE_DIR/quota-blocked.txt" ] || [ -s "$SLOT_DIR/quota-blocked.txt" ]; }; then
+  awk -F'\t' -v qroot="$EGRESS_STATE_DIR/quota-blocked.txt" -v qslot="$SLOT_DIR/quota-blocked.txt" '
+    BEGIN {
+      while ((getline line < qroot) > 0) q[line]=1
+      while ((getline line < qslot) > 0) q[line]=1
+    }
     $1 == "relay" { key = "relay:" $2 }
     $1 == "http"  { key = "http:" $2 }
     $1 == "direct" { next }
@@ -149,8 +156,16 @@ ROTATE_RC=1
 ROTATE_RC=$?
 if [ "$ROTATE_RC" -ne 0 ] || [ ! -s "$SLOT_STATE" ] || [ ! -s "$SLOT_UPSTREAM" ]; then
   log "extra lane selection failed (rc=$ROTATE_RC); canonical egress stays unchanged"
-  rm -f "$SLOT_STATE" "$SLOT_UPSTREAM"
-  write_slots "$CANON_STATE" "" false || true
+  if [ "${EGRESS_EXTRA_ROTATE:-0}" = "1" ]; then
+    # R3968: keep the lane's last known upstream/state on a failed rotation.
+    # Deleting them made the next request look unprovisioned and silently
+    # downgraded it to the zero-message path probe (the incident picked an
+    # untested quota-dead relay 2s before the notification).
+    write_slots "$CANON_STATE" "$SLOT_STATE" false || true
+  else
+    rm -f "$SLOT_STATE" "$SLOT_UPSTREAM"
+    write_slots "$CANON_STATE" "" false || true
+  fi
   exit 2
 fi
 write_slots "$CANON_STATE" "$SLOT_STATE" true || {

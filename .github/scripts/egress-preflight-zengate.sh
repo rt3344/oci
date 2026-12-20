@@ -48,9 +48,19 @@ esac
 printf '%s\n' "$UP" > "$PROBE_DIR/upstream"
 epoch=$(($(cat "$PROBE_DIR/epoch" 2>/dev/null || echo 0) + 1))
 printf '%s\n' "$epoch" > "$PROBE_DIR/epoch"
-# The probe proxy polls epoch every 0.4s. Wait for the tunnel close before the
-# next request so it cannot reuse the previous candidate's provider connection.
-sleep 0.8
+# R3968: the probe proxy polls epoch every 0.05s and writes `epoch.ack` after
+# it closed all live tunnels. Wait for that ack (bounded fallback) instead of
+# a fixed 0.8s sleep, so it cannot reuse the previous candidate's connection.
+_ack=""
+for _i in $(seq 1 25); do
+  _ack=$(cat "$PROBE_DIR/epoch.ack" 2>/dev/null || true)
+  [ "$_ack" = "$epoch" ] && break
+  sleep 0.02
+done
+if [ "$_ack" != "$epoch" ]; then
+  # Older probe proxy / external test stub without ack support.
+  sleep 0.1
+fi
 
 HDR=$(mktemp)
 BODY_FILE=$(mktemp)

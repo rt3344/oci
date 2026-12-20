@@ -37,8 +37,11 @@ lane="${EGRESS_EXTRA_LANE:?}"
 printf 'call lane=%s port=%s provider=%s rotate=%s mode=%s max=%s\n' "$lane" "${EGRESS_EXTRA_PORT:-}" "${EGRESS_EXTRA_PROVIDER:-}" "${EGRESS_EXTRA_ROTATE:-0}" "${EGRESS_EXTRA_PREFLIGHT_MODE:-}" "${EGRESS_SELECT_MAX:-}" \
   >> "$STUB_CALLS"
 if [ "${STUB_SELECT_MODE:-ok}" = "fail" ]; then
-  # Real select-extra removes the slot on failure (no candidate answered).
-  rm -f "$EGRESS_STATE_DIR/slots/$lane/upstream" "$EGRESS_STATE_DIR/slots/$lane/exit-proxy.json"
+  # Real select-extra removes the slot on provisioning failure, but R3968
+  # keeps the last upstream/state when an explicit rotation fails.
+  if [ "${EGRESS_EXTRA_ROTATE:-0}" != "1" ]; then
+    rm -f "$EGRESS_STATE_DIR/slots/$lane/upstream" "$EGRESS_STATE_DIR/slots/$lane/exit-proxy.json"
+  fi
   echo "stub selection failure" >&2
   exit 2
 fi
@@ -332,6 +335,118 @@ printf '2602:fa00::/24\n' > "$EGRESS_STATE_DIR/quota-blocked.txt"
 STUB_SELECT_MODE=rotate bash "$MANAGER" --once >/dev/null 2>&1
 ck "R3803: idle lane under a blocked IPv6 prefix is pre-rotated" \
   "$([ "$(calls)" = 1 ] && [ "$(slot 8 | jq -r '.upstream')" = 'relay:10.0.8.2:443' ] && echo 0 || echo 1)"
+
+
+# ── R3968: rotate failures keep lane state and retry quickly ────────────────
+fresh
+seed_lane 9 relay:10.0.9.1:443 10.0.9.1
+bash "$WRITER" >/dev/null 2>&1
+printf '{"v":1,"mode":"rotate","lane":9,"provider":"opencode-x9","from":"relay:10.0.9.1:443","sid":"ses_rotate000009"}\n' \
+  > "$REQ/lane-9.json"
+STUB_SELECT_MODE=fail bash "$MANAGER" --once >/dev/null 2>&1
+ck "R3968: failed rotation keeps upstream/state for the next retry" \
+  "$([ "$(head -n 1 "$EGRESS_STATE_DIR/slots/9/upstream")" = 'relay:10.0.9.1:443' ] \
+     && [ -s "$EGRESS_STATE_DIR/slots/9/exit-proxy.json" ] && echo 0 || echo 1)"
+ck "R3968: failed rotation publishes the lane unavailable as provision_failed" \
+  "$([ "$(slotready 9)" = false ] && [ "$(slotreason 9)" = provision_failed ] && echo 0 || echo 1)"
+ck "R3968: failed rotation keeps the request queued" \
+  "$([ -e "$REQ/lane-9.json" ] && [ -e "$EGRESS_STATE_DIR/slots/9/select-failed" ] && echo 0 || echo 1)"
+# 10s old: past the 3s rotate retry cooldown, still inside the legacy 300s one.
+touch -d '10 seconds ago' "$EGRESS_STATE_DIR/slots/9/select-failed"
+STUB_SELECT_MODE=rotate bash "$MANAGER" --once >/dev/null 2>&1
+ck "R3968: explicit rotate retries after 3s cooldown instead of waiting 5m" \
+  "$([ "$(calls)" = 2 ] && [ "$(slot 9 | jq -r '.upstream')" = 'relay:10.0.9.2:443' ] \
+     && [ "$(slotready 9)" = true ] && [ ! -e "$REQ/lane-9.json" ] && echo 0 || echo 1)"
+ck "R3968: retried rotation still uses the real zengate probe" \
+  "$(tail -n 1 "$STUB_CALLS" | grep -qF 'rotate=1 mode=zengate' && echo 0 || echo 1)"
+
+# The incident lost lane state on failure and the next pass downgraded the
+# rotate request to zero-message provisioning (mode=path). R3968 keeps rotate=1.
+fresh
+mkreq 10
+printf '{"v":1,"mode":"rotate","lane":10,"provider":"opencode-x10","from":"relay:10.0.10.1:443","sid":"ses_rotate000010"}\n' \
+  > "$REQ/lane-10.json"
+STUB_SELECT_MODE=rotate bash "$MANAGER" --once >/dev/null 2>&1
+ck "R3968: rotate request with missing state still probes with rotate=1" \
+  "$(grep -qF 'lane=10' "$STUB_CALLS" \
+     && grep -F 'lane=10' "$STUB_CALLS" | grep -qF 'rotate=1 mode=zengate max=9' && echo 0 || echo 1)"
+
+# Loop tick + immediate publish: old manager slept 5s between ticks.
+fresh
+STUB_SELECT_MODE=ok EGRESS_POOL_PATROL=0 bash "$MANAGER" > "$TD/loop.log" 2>&1 &
+mpid=$!
+for _ in $(seq 1 40); do [ -s "$SLOTS" ] && break; sleep 0.05; done
+t0=$(date +%s%N)
+mkreq 11
+loop_ok=0
+for _ in $(seq 1 35); do
+  if [ "$(slotready 11)" = true ]; then loop_ok=1; break; fi
+  sleep 0.1
+done
+t1=$(date +%s%N)
+loop_ms=$(( (t1 - t0) / 1000000 ))
+kill "$mpid" 2>/dev/null || true
+wait "$mpid" 2>/dev/null || true
+[ "$loop_ok" = 1 ]
+ck "R3968: loop manager picks up a fresh request on the 1s tick" $?
+[ "$loop_ms" -lt 3000 ]
+ck "R3968: fresh request provisions within 3s (${loop_ms}ms; old 5s tick would miss)" $?
+kill "$(cat "$EGRESS_STATE_DIR/exit-pool-manager.pid" 2>/dev/null | awk '{print $1}')" 2>/dev/null || true
+
+# ── R3968: select-extra merges root + slot quota lists, keeps state on fail ─
+QS="$TD/qmerge"
+mkdir -p "$QS/egress/slots/2" "$QS/home/.config/opencode"
+printf '{"kind":"relay","upstream":"relay:1.2.3.4:443","egress_ip":"1.2.3.4","direct_ip":"5.6.7.8"}\n' \
+  > "$QS/egress/canon.json"
+printf 'relay\t10.0.5.1:443\t1\nrelay\t10.0.5.2:443\t2\nrelay\t10.0.5.3:443\t3\nrelay\t10.0.5.4:443\t4\n' \
+  > "$QS/egress/candidates.tsv"
+printf 'relay:10.0.5.1:443\n' > "$QS/egress/quota-blocked.txt"
+printf 'relay:10.0.5.3:443\n' > "$QS/egress/slots/2/quota-blocked.txt"
+printf 'relay:10.0.5.2:443\n' > "$QS/egress/slots/2/upstream"
+printf '{"kind":"relay","upstream":"relay:10.0.5.2:443","egress_ip":"10.0.5.2","direct_ip":"5.6.7.8"}\n' \
+  > "$QS/egress/slots/2/exit-proxy.json"
+QCAP="$QS/captured.tsv"
+HOME="$QS/home" RUNNER_TEMP="$QS/rt" EGRESS_STATE_DIR="$QS/egress" \
+  EGRESS_STATE_FILE="$QS/egress/canon.json" EGRESS_LOCAL_PORT=8089 \
+  EGRESS_CANDIDATES_FILE="$QS/egress/candidates.tsv" EGRESS_EXTRA_LANE=2 \
+  EGRESS_EXTRA_PORT=8102 EGRESS_EXTRA_PROVIDER=opencode-x2 \
+  EGRESS_EXTRA_ROTATE=1 EGRESS_EXTRA_WRITE_SLOTS=0 STUB_CAPTURE="$QCAP" \
+  bash "$EX/select-extra-egress.sh" >/dev/null 2>&1
+ck "R3968: select-extra filters both root and slot-local quota lists" \
+  "$([ "$(cat "$QCAP" 2>/dev/null)" = "$(printf 'relay\t10.0.5.4:443\t4')" ] && echo 0 || echo 1)"
+
+FX="$TD/sel-fail"
+mkdir -p "$FX/scripts" "$FX/egress/slots/2" "$FX/home/.config/opencode"
+cp "$HERE/select-extra-egress.sh" "$FX/scripts/"
+: > "$FX/scripts/egress-lib.sh"
+cat > "$FX/scripts/egress-rotate.sh" <<'ROT'
+#!/usr/bin/env bash
+exit 2
+ROT
+chmod +x "$FX/scripts/egress-rotate.sh"
+printf '{"kind":"relay","upstream":"relay:1.2.3.4:443","egress_ip":"1.2.3.4","direct_ip":"5.6.7.8"}\n' \
+  > "$FX/egress/canon.json"
+printf 'relay\t10.0.6.1:443\t1\n' > "$FX/egress/candidates.tsv"
+printf 'relay:10.0.6.2:443\n' > "$FX/egress/slots/2/upstream"
+printf '{"kind":"relay","upstream":"relay:10.0.6.2:443","egress_ip":"10.0.6.2","direct_ip":"5.6.7.8"}\n' \
+  > "$FX/egress/slots/2/exit-proxy.json"
+cp "$FX/egress/slots/2/upstream" "$FX/upstream.before"
+cp "$FX/egress/slots/2/exit-proxy.json" "$FX/state.before"
+HOME="$FX/home" RUNNER_TEMP="$FX/rt" EGRESS_STATE_DIR="$FX/egress" \
+  EGRESS_STATE_FILE="$FX/egress/canon.json" EGRESS_LOCAL_PORT=8089 \
+  EGRESS_CANDIDATES_FILE="$FX/egress/candidates.tsv" EGRESS_EXTRA_LANE=2 \
+  EGRESS_EXTRA_PORT=8102 EGRESS_EXTRA_PROVIDER=opencode-x2 \
+  EGRESS_EXTRA_ROTATE=1 EGRESS_PROBE_MODEL=mock \
+  bash "$FX/scripts/select-extra-egress.sh" >/dev/null 2>&1
+fxrc=$?
+[ "$fxrc" -ne 0 ] \
+  && cmp -s "$FX/egress/slots/2/upstream" "$FX/upstream.before" \
+  && cmp -s "$FX/egress/slots/2/exit-proxy.json" "$FX/state.before"
+ck "R3968: failed select-extra rotation preserves upstream and exit state" $?
+fxout="$FX/home/.config/opencode/exit-slots.json"
+[ -s "$fxout" ] && [ "$(jq -r '.slots[] | select(.lane==2) | .available' "$fxout")" = false ] \
+  && [ "$(jq -r '.slots[] | select(.lane==2) | .upstream' "$fxout")" = 'relay:10.0.6.2:443' ]
+ck "R3968: failed select-extra rotation publishes the lane unavailable with its old upstream" $?
 
 if [ "$fail" -ne 0 ]; then
   echo "exit-pool: FAIL"

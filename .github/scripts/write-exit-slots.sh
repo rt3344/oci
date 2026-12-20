@@ -103,6 +103,11 @@ trap 'rm -f "$tmp"' EXIT
         # R3789: keep the lane published (the bridge needs to know it exists
         # to rotate it / move sessions off) but stop calling it available.
         reason="quota_blocked"
+      elif fresh_marker "$slot_dir/select-failed" 300; then
+        # R3968: a failed rotation keeps the last upstream for retry, but the
+        # lane must not be advertised available — a replacement session would
+        # otherwise be placed right back on the exit that just failed.
+        reason="provision_failed"
       elif [ "$GATEWAY_OK" = 1 ]; then
         available=true
       else

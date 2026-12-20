@@ -63,15 +63,26 @@ MODE="${MODE#--}"
 [ "$MODE" = "once" ] || MODE="loop"
 FAIL_COOLDOWN="${EGRESS_EXTRA_FAIL_COOLDOWN:-300}"
 REQUEST_MAX_AGE="${EGRESS_EXTRA_REQUEST_MAX_AGE:-1800}"
+# R3968: the 429 recovery budget is <=10s end to end. The old 5s loop slept
+# through almost half of it before even looking at a fresh rotate request.
+# Tick every second; patrol cadence stays 60s (counted in ticks).
+TICK_SECONDS="${EGRESS_POOL_TICK:-1}"
+case "$TICK_SECONDS" in ''|*[!0-9]*|0) TICK_SECONDS=1 ;; esac
+# A failed explicit rotation leaves `select-failed` behind. Provisioning waits
+# the full 5-minute cooldown, but a live 429 retry must come back quickly (and
+# the 60s candidate blacklist from the failed pass makes the retry skip the
+# dead relays and scan the next candidates).
+ROTATE_FAIL_COOLDOWN="${EGRESS_EXTRA_ROTATE_FAIL_COOLDOWN:-3}"
+case "$ROTATE_FAIL_COOLDOWN" in ''|*[!0-9]*) ROTATE_FAIL_COOLDOWN=3 ;; esac
 # R3803: idle quota-blocked lane patrol. One lane per pass; `PATROL_EVERY`
-# counts 5s loop ticks (12 = 60s). A fresh claim is busy; after the claim TTL
-# the lane is idle again. The cooldown only gates *patrol*, never a bridge
-# rotate request.
+# counts loop ticks (60 = 60s at the 1s tick). A fresh claim is busy; after
+# the claim TTL the lane is idle again. The cooldown only gates *patrol*,
+# never a bridge rotate request.
 PATROL="${EGRESS_POOL_PATROL:-1}"
-PATROL_EVERY="${EGRESS_POOL_PATROL_EVERY:-12}"
+PATROL_EVERY="${EGRESS_POOL_PATROL_EVERY:-60}"
 PATROL_COOLDOWN="${EGRESS_POOL_PATROL_COOLDOWN:-300}"
 CLAIM_TTL="${EGRESS_POOL_CLAIM_TTL:-600}"
-case "$PATROL_EVERY" in ''|*[!0-9]*) PATROL_EVERY=12 ;; esac
+case "$PATROL_EVERY" in ''|*[!0-9]*) PATROL_EVERY=60 ;; esac
 case "$PATROL_COOLDOWN" in ''|*[!0-9]*) PATROL_COOLDOWN=300 ;; esac
 case "$CLAIM_TTL" in ''|*[!0-9]*) CLAIM_TTL=600 ;; esac
 # Test seam: the offline regression points this at a stub selector.
@@ -174,11 +185,18 @@ select_lane() { # <lane> [rotate]
     # churn another candidate if the replacement exit is blocked as well.
     [ "$rotate" = "1" ] && : > "$slot_dir/last-rotate"
     rm -f "$slot_dir/select-failed" "$REQUEST_DIR/lane-${lane}.json"
+    # R3968: publish immediately so the bridge / auto-continue file watch sees
+    # the new exit without waiting for the periodic refresh.
+    write_slots
     log "lane=$lane ready upstream=$(head -n 1 "$slot_dir/upstream" 2>/dev/null) egress=$(jq -r '.egress_ip // "unknown"' "$slot_dir/exit-proxy.json" 2>/dev/null || echo unknown)"
     return 0
   fi
   : > "$slot_dir/select-failed"
-  log "lane=$lane selection failed rc=$rc (cooldown ${FAIL_COOLDOWN}s; see slots/$lane/select.log)"
+  if [ "$rotate" = "1" ]; then
+    log "lane=$lane rotation failed rc=$rc (retry cooldown ${ROTATE_FAIL_COOLDOWN}s; see slots/$lane/select.log)"
+  else
+    log "lane=$lane selection failed rc=$rc (cooldown ${FAIL_COOLDOWN}s; see slots/$lane/select.log)"
+  fi
   return 1
 }
 
@@ -217,12 +235,15 @@ process_requests() {
       changed=1
       continue
     fi
-    if fresh_marker "$slot_dir/select-failed" "$FAIL_COOLDOWN"; then
-      continue
-    fi
-    if [ "$mode" = "rotate" ] && lane_has_upstream "$lane"; then
+    # R3968: explicit rotate always re-runs the real zengate probe, even if a
+    # previous attempt lost the lane state (old selector deleted upstream on
+    # failure and this path used to downgrade to zero-message provisioning).
+    # Its failure cooldown is short so the 10s recovery budget can retry.
+    if [ "$mode" = "rotate" ]; then
+      fresh_marker "$slot_dir/select-failed" "$ROTATE_FAIL_COOLDOWN" && continue
       select_lane "$lane" 1 || true
     else
+      fresh_marker "$slot_dir/select-failed" "$FAIL_COOLDOWN" && continue
       select_lane "$lane" || true
     fi
     changed=1
@@ -314,5 +335,5 @@ while :; do
     patrol_idle_quota_lanes
   fi
   [ $((ticks % 6)) -eq 0 ] && write_slots
-  sleep 5
+  sleep "$TICK_SECONDS"
 done

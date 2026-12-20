@@ -48,7 +48,10 @@ egress_bl_prune
 mkdir -p "$EGRESS_STATE_DIR"
 [ -f "$EGRESS_CANDIDATES_FILE" ] || { echo "rotate: no candidate list"; exit 1; }
 
-PREFLIGHT_TMO="${EGRESS_PREFLIGHT_TIMEOUT:-20}"
+# R3968: a rotate probe must fail within the <=10s recovery budget. Live
+# zengate probes answer in 1-2s; the old 20s curl timeout let one dead relay
+# block an entire batch for 20s.
+PREFLIGHT_TMO="${EGRESS_PREFLIGHT_TIMEOUT:-8}"
 # R3076（运营者：「检查一下热切换出口有没有200检查（依赖zengate）」）：
 # 热切换必须验证候选出口能完成一次真实推理，而不是只验证隧道可达。path 预检
 # 对已耗尽额度的出口同样返回 200；2026-11-29 06:19–06:27 连续 5 次热切换都只
@@ -84,10 +87,12 @@ if [ "$PROBE_ENGINE" = "zengate" ]; then
   slot_probe_port() { if [ "${1:-0}" = 0 ]; then printf '%s' "$PROBE_PORT_BASE"; else printf '%s' "$((PROBE_PORT_BASE + $1))"; fi; }
   slot_zg_port() { if [ "${1:-0}" = 0 ]; then printf '%s' "$ZG_PORT_BASE"; else printf '%s' "$((ZG_PORT_BASE + $1))"; fi; }
   stop_probe_slots() {
-    local i
+    local i pids=()
     for ((i = 0; i < PROBE_SLOTS; i++)); do
-      EGRESS_PROBE_DIR="$(slot_probe_dir "$i")" bash "$SCRIPT_DIR/egress-probe-server.sh" stop 2>/dev/null || true
+      EGRESS_PROBE_DIR="$(slot_probe_dir "$i")" bash "$SCRIPT_DIR/egress-probe-server.sh" stop 2>/dev/null &
+      pids+=("$!")
     done
+    [ "${#pids[@]}" -gt 0 ] && wait "${pids[@]}" 2>/dev/null || true
   }
   start_probe_slots() {
     local want="$1" i
@@ -205,33 +210,35 @@ rotate_launch_probe() {
   if [ "$PROBE_ENGINE" = "zengate" ] && [ "$PROBE_SLOTS" -ge 1 ]; then
     envs=(EGRESS_PROBE_DIR="$(slot_probe_dir "$slot")" EGRESS_ZENGATE_PORT="$(slot_zg_port "$slot")")
   fi
+  # R3968: each probe writes a `<out>.done` marker when finished so the batch
+  # waiter can poll completions and stop slow probes without blocking.
   case "$PROBE_ENGINE" in
     path)
       [ "$DIRECT_IP" != "unknown" ] && expected="$DIRECT_IP"
       if [ ${#envs[@]} -gt 0 ]; then
-        env "${envs[@]}" EGRESS_PREFLIGHT_META="$meta" EGRESS_EXPECTED_IP="$expected" \
-          bash "$SCRIPT_DIR/egress-preflight-path.sh" "$kind" "$ptarget" "$PREFLIGHT_TMO" > "$out" 2>/dev/null &
+        ( env "${envs[@]}" EGRESS_PREFLIGHT_META="$meta" EGRESS_EXPECTED_IP="$expected" \
+          bash "$SCRIPT_DIR/egress-preflight-path.sh" "$kind" "$ptarget" "$PREFLIGHT_TMO" > "$out" 2>/dev/null; : > "$out.done" ) &
       else
-        EGRESS_PREFLIGHT_META="$meta" EGRESS_EXPECTED_IP="$expected" \
-          bash "$SCRIPT_DIR/egress-preflight-path.sh" "$kind" "$ptarget" "$PREFLIGHT_TMO" > "$out" 2>/dev/null &
+        ( EGRESS_PREFLIGHT_META="$meta" EGRESS_EXPECTED_IP="$expected" \
+          bash "$SCRIPT_DIR/egress-preflight-path.sh" "$kind" "$ptarget" "$PREFLIGHT_TMO" > "$out" 2>/dev/null; : > "$out.done" ) &
       fi
       ;;
     zengate)
       if [ ${#envs[@]} -gt 0 ]; then
-        env "${envs[@]}" EGRESS_PREFLIGHT_META="$meta" \
-          bash "$SCRIPT_DIR/egress-preflight-zengate.sh" "$kind" "$ptarget" "$PREFLIGHT_TMO" > "$out" 2>/dev/null &
+        ( env "${envs[@]}" EGRESS_PREFLIGHT_META="$meta" \
+          bash "$SCRIPT_DIR/egress-preflight-zengate.sh" "$kind" "$ptarget" "$PREFLIGHT_TMO" > "$out" 2>/dev/null; : > "$out.done" ) &
       else
-        EGRESS_PREFLIGHT_META="$meta" \
-          bash "$SCRIPT_DIR/egress-preflight-zengate.sh" "$kind" "$ptarget" "$PREFLIGHT_TMO" > "$out" 2>/dev/null &
+        ( EGRESS_PREFLIGHT_META="$meta" \
+          bash "$SCRIPT_DIR/egress-preflight-zengate.sh" "$kind" "$ptarget" "$PREFLIGHT_TMO" > "$out" 2>/dev/null; : > "$out.done" ) &
       fi
       ;;
     *)
       if [ ${#envs[@]} -gt 0 ]; then
-        env "${envs[@]}" EGRESS_PREFLIGHT_META="$meta" \
-          bash "$SCRIPT_DIR/egress-preflight.sh" "$kind" "$ptarget" "$PREFLIGHT_TMO" > "$out" 2>/dev/null &
+        ( env "${envs[@]}" EGRESS_PREFLIGHT_META="$meta" \
+          bash "$SCRIPT_DIR/egress-preflight.sh" "$kind" "$ptarget" "$PREFLIGHT_TMO" > "$out" 2>/dev/null; : > "$out.done" ) &
       else
-        EGRESS_PREFLIGHT_META="$meta" \
-          bash "$SCRIPT_DIR/egress-preflight.sh" "$kind" "$ptarget" "$PREFLIGHT_TMO" > "$out" 2>/dev/null &
+        ( EGRESS_PREFLIGHT_META="$meta" \
+          bash "$SCRIPT_DIR/egress-preflight.sh" "$kind" "$ptarget" "$PREFLIGHT_TMO" > "$out" 2>/dev/null; : > "$out.done" ) &
       fi
       ;;
   esac
@@ -299,7 +306,10 @@ while IFS=$'\t' read -r kind target source; do
     continue
   fi
   # R2546: never re-probe an IP that already answered quota earlier in this run.
-  if [ "$REASON" = "quota" ] && rotate_key_quota "$key"; then
+  # R3968: also applies to explicit manual rotate retries (EGRESS_EXTRA_ROTATE=1);
+  # the old manual path ignored the slot-local quota list and re-probed the
+  # same quota-dead relays on every retry.
+  if { [ "$REASON" = "quota" ] || { [ "$REASON" = "manual" ] && [ "${EGRESS_EXTRA_ROTATE:-0}" = "1" ]; }; } && rotate_key_quota "$key"; then
     echo "rotate: skip quota-limited $key (already tried this run)"
     skipped_quota=$((skipped_quota + 1))
     continue
@@ -343,6 +353,199 @@ done < <(egress_prioritize_candidates "$EGRESS_CANDIDATES_FILE" "$ROTATE_PRIORIT
 # ---- 2) 分批并发探测；批内按顺序消费，第一个可用者胜出 -------------------
 n_el=${#EL_KEY[@]}
 idx=0
+# R3968: bounded rotation budget. Measured live rotations took 10-31s because a
+# hung candidate blocked the batch and several batches were scanned in turn.
+# 8s total leaves room for the manager tick + publish + recovery inside 10s.
+ROTATE_BUDGET_S="${EGRESS_ROTATE_BUDGET_S:-8}"
+case "$ROTATE_BUDGET_S" in ''|*[!0-9]*|0) ROTATE_BUDGET_S=8 ;; esac
+ROTATE_GRACE_MS="${EGRESS_ROTATE_GRACE_MS:-400}"
+case "$ROTATE_GRACE_MS" in ''|*[!0-9]*) ROTATE_GRACE_MS=400 ;; esac
+# R3968: the probe subshell spawns the preflight script, which spawns curl.
+# Killing only the subshell leaves those children alive (and the proxy/trace
+# requests running), so stop the whole descendant tree and reap the parent.
+rotate_probe_descendants() {
+  local parent="$1" child
+  for child in $(pgrep -P "$parent" 2>/dev/null || true); do
+    rotate_probe_descendants "$child"
+    printf '%s\n' "$child"
+  done
+}
+rotate_kill_probe() {
+  local pid="${1:-}" d
+  [ -n "$pid" ] || return 0
+  for d in $(rotate_probe_descendants "$pid"); do kill -TERM "$d" 2>/dev/null || true; done
+  kill -TERM "$pid" 2>/dev/null || true
+  sleep 0.02
+  for d in $(pgrep -P "$pid" 2>/dev/null || true); do
+    for _c in $(rotate_probe_descendants "$d"); do kill -KILL "$_c" 2>/dev/null || true; done
+    kill -KILL "$d" 2>/dev/null || true
+  done
+  kill -KILL "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
+rotate_cleanup_batch_probes() {
+  local from="$1" to="$2" reason="${3:-}" k out
+  for ((k = from; k < to; k++)); do
+    [ "${B_PROCESSED[$k]:-0}" = 1 ] && continue
+    out="${B_OUT[$k]:-}"
+    [ -n "$reason" ] && echo "rotate: $reason target=${EL_TARGET[$k]}"
+    [ -n "${B_PID[$k]:-}" ] && rotate_kill_probe "${B_PID[$k]}"
+    [ -n "$out" ] && rm -f "$out" "${B_META[$k]:-}" "${out}.done" "${out}.stable"
+  done
+}
+
+# R3968: evaluate one finished probe. Defined at top level so the batch waiter
+# can process any candidate that completes first instead of blocking on a slow
+# earlier candidate; `first_usable` still resolves to the lowest candidate
+# index that is usable inside the grace window (R3558 order contract).
+rotate_process_candidate() {
+  local j="$1" pid="${B_PID[$1]:-}" out="${B_OUT[$1]}" meta="${B_META[$1]}"
+  local raw ra stable_egress code why kind target key usable failed_egress
+  local fail_ttl bl_reason _short_max _ek stable_file trace_tmo _trace_now_ns
+  local rem_ns _trace_after_ns
+  [ -n "$pid" ] && { wait "$pid" 2>/dev/null || true; }
+  raw=$(cat "$out" 2>/dev/null || true)
+  ra=""; stable_egress=""
+  if [ -f "$meta" ]; then
+    ra=$(sed -n 's/^retry_after=//p' "$meta" 2>/dev/null | head -1)
+    # path 预检把稳定出口写在 meta；zengate 的 relay/http 仍走下面的 trace。
+    stable_egress=$(sed -n 's/^egress=//p' "$meta" 2>/dev/null | tail -1)
+  fi
+  rm -f "$out" "$meta" "${out}.done" "${out}.stable"
+  code=${raw%%$'\t'*}; why=${raw##*$'\t'}
+  [ -n "$code" ] || code=000
+  [ -n "$why" ] || why=transport
+  kind="${EL_KIND[$j]}"; target="${EL_TARGET[$j]}"; key="${EL_KEY[$j]}"
+  usable=1
+
+  if [ "$code" = "200" ] && { [ "$why" = "ok" ] || [ "$why" = "path_ok" ]; }; then
+    # R2551: 与 select-proxy 同一判据——relay 出口 IP 若轮换，preflight 的 200
+    # 不能代表真实会话将使用的 IP，必须跳过，避免“200 后仍 429”。
+    if [ "$PROBE_ENGINE" != "path" ] && { [ "$kind" = "relay" ] || [ "$kind" = "http" ]; }; then
+      stable_file="$EGRESS_STATE_DIR/stable-rotate.$$.$j"
+      trace_tmo="${EGRESS_TRACE_TIMEOUT:-6}"
+      case "$trace_tmo" in ''|*[!0-9]*|0) trace_tmo=6 ;; esac
+      _trace_now_ns=$(date +%s%N 2>/dev/null || echo 0)
+      if [ "$_trace_now_ns" -gt 0 ] 2>/dev/null; then
+        rem_ns=$((ROTATE_DEADLINE_NS - _trace_now_ns))
+        if [ "$rem_ns" -le 200000000 ] 2>/dev/null; then
+          echo "rotate: rotation budget ${ROTATE_BUDGET_S}s exhausted before stability trace; skipping candidate $kind $target"
+          other_fails=$((other_fails + 1))
+          usable=0
+          deadline_hit=1
+        elif [ "$rem_ns" -lt $((trace_tmo * 1000000000)) ] 2>/dev/null; then
+          trace_tmo=$(printf '%d.%03d' $((rem_ns / 1000000000)) $(((rem_ns % 1000000000) / 1000000)))
+        fi
+      fi
+      if [ "$usable" = 1 ] && ! EGRESS_TRACE_TIMEOUT="$trace_tmo" egress_trace_stable "$kind" "$target" 8 > "$stable_file"; then
+        echo "rotate: candidate $kind $target passed preflight but egress rotates (saw ${EGRESS_TRACE_SEEN:-?}); skipping: preflight cannot validate the IP the real session will use"
+        other_fails=$((other_fails + 1))
+        _trace_after_ns=$(date +%s%N 2>/dev/null || echo 0)
+        if [ "$_trace_after_ns" -gt 0 ] 2>/dev/null && [ "$_trace_after_ns" -ge "$ROTATE_DEADLINE_NS" ] 2>/dev/null; then
+          deadline_hit=1
+        fi
+        # Only quarantine as rotating when the sample actually completed
+        # inside the budget; a budget-truncated trace is not proof.
+        if [ "$deadline_hit" != 1 ]; then
+          unstable_block_add "$key"
+          egress_bl_add "$key" "" "unstable-egress" "$TTL" || true
+        fi
+        usable=0
+      elif [ "$usable" = 1 ]; then
+        stable_egress=$(cat "$stable_file")
+        rm -f "$stable_file"
+      fi
+    fi
+    # R3161（D8）：relay/http 的稳定出口等于 runner 直连 IP 时，热切换并没有换
+    # 出口；watcher 的启动复测会判成 silent direct 并停轮。跳过它继续扫下一个。
+    if [ "$usable" = 1 ] && { [ "$kind" = "relay" ] || [ "$kind" = "http" ]; } \
+       && egress_exit_equals_direct "$stable_egress" "$DIRECT_IP"; then
+      echo "rotate: candidate $kind $target preflight 200 but egress=$stable_egress equals the runner direct IP; skipping: hot switch would not change the exit (watcher would stop as silent direct)"
+      other_fails=$((other_fails + 1))
+      unstable_block_add "$key"
+      usable=0
+    fi
+    # R3154: apply the exit-scoped blacklist before committing the switch.
+    if [ "$usable" = 1 ] && [ -n "$stable_egress" ] && egress_bl_has_egress "$stable_egress"; then
+      echo "rotate: candidate $kind $target exits via blacklisted egress=$stable_egress; skipping"
+      other_fails=$((other_fails + 1))
+      unstable_block_add "$key"
+      usable=0
+    fi
+    if [ "$usable" = 1 ] && [ "$REASON" = "quota" ] && [ -n "$stable_egress" ]; then
+      _ek=$(egress_bl_egress_key "$stable_egress" 2>/dev/null || true)
+      if [ -n "$_ek" ] && quota_blocked "$_ek"; then
+        echo "rotate: candidate $kind $target exits via quota-limited egress=$_ek; skipping (already tried this run)"
+        skipped_quota=$((skipped_quota + 1))
+        unstable_block_add "$key"
+        usable=0
+      fi
+    fi
+    if [ "$usable" = 1 ]; then
+      B_STABLE[$j]="$stable_egress"
+      if [ "$first_usable" -lt 0 ] || [ "$j" -lt "$first_usable" ]; then
+        if [ "$first_usable" -ge 0 ]; then
+          usable_keys+=("${EL_KEY[$first_usable]}")
+        fi
+        first_usable=$j
+        if [ "$grace_ns" = 0 ]; then
+          grace_ns=$(( $(date +%s%N 2>/dev/null || echo 0) + ROTATE_GRACE_MS * 1000000 ))
+        fi
+      else
+        usable_keys+=("$key")
+      fi
+    fi
+  else
+    failed_egress=""
+    if [ "$kind" = "direct" ]; then
+      failed_egress="$DIRECT_IP"
+    elif [ "$why" = "quota" ] || [ "$why" = "body_error" ] || [ "$why" = "edge_blocked" ]; then
+      failed_egress=$(egress_candidate_ip "$kind" "$target" 2>/dev/null || true)
+    fi
+    # R3084: a quota 429 carries the provider's real reset window. Use the
+    # longer of the 30m floor and Retry-After, exactly like select-proxy.sh.
+    fail_ttl="$TTL"
+    bl_reason="$why"
+    if [ "$why" = "edge_blocked" ]; then
+      # R3563: same 6h horizon and reason as the watcher's provider-auth ban,
+      # so the exit (not just this entry) is skipped by later rotations.
+      fail_ttl=21600
+      bl_reason="provider-auth-403-edge-ip"
+    fi
+    if [ "$why" = "quota" ] && [ -n "$ra" ] && [ "$ra" -gt "$fail_ttl" ] 2>/dev/null; then
+      fail_ttl="$ra"
+    fi
+    if [ "$why" = "rate_limit" ]; then
+      # R3794: a transient 429 proves the exit is alive; cool only this entry
+      # down for the hint (bounded), never for the run-scoped quota block.
+      _short_max="${EGRESS_SHORT_RETRY_MAX:-300}"
+      case "$_short_max" in ''|*[!0-9]*) _short_max=300 ;; esac
+      fail_ttl=60
+      if [ -n "$ra" ] && [ "$ra" -gt "$fail_ttl" ] 2>/dev/null \
+         && [ "$ra" -le "$_short_max" ] 2>/dev/null; then
+        fail_ttl="$ra"
+      fi
+    fi
+    if [ "$why" = "quota" ]; then
+      quota_fails=$((quota_fails + 1))
+      quota_block_add "$key"
+    else
+      other_fails=$((other_fails + 1))
+    fi
+    egress_bl_add "$key" "$failed_egress" "$bl_reason" "$fail_ttl" || true
+    if [ "$EGRESS_BLACKLIST_ENABLED" = "1" ]; then
+      echo "rotate: candidate $kind $target failed code=$code reason=$why egress=${failed_egress:-?} (blacklist ${fail_ttl}s${ra:+ retry_after=${ra}s})"
+    else
+      echo "rotate: candidate $kind $target failed code=$code reason=$why egress=${failed_egress:-?} (blacklist disabled)"
+    fi
+  fi
+  B_PROCESSED[$j]=1
+}
+ROTATE_T0_NS=$(date +%s%N 2>/dev/null || echo 0)
+ROTATE_DEADLINE_NS=$((ROTATE_T0_NS + ROTATE_BUDGET_S * 1000000000))
+grace_ns=0
+deadline_hit=0
+stop_scan=0
 while [ "$idx" -lt "$n_el" ]; do
   b_end=$((idx + EFF_PARALLEL))
   [ "$b_end" -gt "$n_el" ] && b_end=$n_el
@@ -357,118 +560,60 @@ while [ "$idx" -lt "$n_el" ]; do
 
   first_usable=-1
   usable_keys=()
+  grace_ns=0
+  B_PROCESSED=()
   for ((j = idx; j < b_end; j++)); do
-    pid="${B_PID[$j]:-}"
-    [ -n "$pid" ] && { wait "$pid" 2>/dev/null || true; }
-    out="${B_OUT[$j]}"; meta="${B_META[$j]}"
-    raw=$(cat "$out" 2>/dev/null || true)
-    ra=""; stable_egress=""
-    if [ -f "$meta" ]; then
-      ra=$(sed -n 's/^retry_after=//p' "$meta" 2>/dev/null | head -1)
-      # path 预检把稳定出口写在 meta；zengate 的 relay/http 仍走下面的 trace。
-      stable_egress=$(sed -n 's/^egress=//p' "$meta" 2>/dev/null | tail -1)
-    fi
-    rm -f "$out" "$meta"
-    code=${raw%%$'\t'*}; why=${raw##*$'\t'}
-    [ -n "$code" ] || code=000
-    [ -n "$why" ] || why=transport
-    kind="${EL_KIND[$j]}"; target="${EL_TARGET[$j]}"; key="${EL_KEY[$j]}"
-    usable=1
-
-    if [ "$code" = "200" ] && { [ "$why" = "ok" ] || [ "$why" = "path_ok" ]; }; then
-      # R2551: 与 select-proxy 同一判据——relay 出口 IP 若轮换，preflight 的 200
-      # 不能代表真实会话将使用的 IP，必须跳过，避免“200 后仍 429”。
-      if [ "$PROBE_ENGINE" != "path" ] && { [ "$kind" = "relay" ] || [ "$kind" = "http" ]; }; then
-        stable_file="$EGRESS_STATE_DIR/stable-rotate.$$.$j"
-        if ! egress_trace_stable "$kind" "$target" 8 > "$stable_file"; then
-          echo "rotate: candidate $kind $target passed preflight but egress rotates (saw ${EGRESS_TRACE_SEEN:-?}); skipping: preflight cannot validate the IP the real session will use"
-          other_fails=$((other_fails + 1))
-          unstable_block_add "$key"
-          egress_bl_add "$key" "" "unstable-egress" "$TTL" || true
-          usable=0
-        else
-          stable_egress=$(cat "$stable_file")
-          rm -f "$stable_file"
-        fi
-      fi
-      # R3161（D8）：relay/http 的稳定出口等于 runner 直连 IP 时，热切换并没有换
-      # 出口；watcher 的启动复测会判成 silent direct 并停轮。跳过它继续扫下一个。
-      if [ "$usable" = 1 ] && { [ "$kind" = "relay" ] || [ "$kind" = "http" ]; } \
-         && egress_exit_equals_direct "$stable_egress" "$DIRECT_IP"; then
-        echo "rotate: candidate $kind $target preflight 200 but egress=$stable_egress equals the runner direct IP; skipping: hot switch would not change the exit (watcher would stop as silent direct)"
-        other_fails=$((other_fails + 1))
-        unstable_block_add "$key"
-        usable=0
-      fi
-      # R3154: apply the exit-scoped blacklist before committing the switch.
-      if [ "$usable" = 1 ] && [ -n "$stable_egress" ] && egress_bl_has_egress "$stable_egress"; then
-        echo "rotate: candidate $kind $target exits via blacklisted egress=$stable_egress; skipping"
-        other_fails=$((other_fails + 1))
-        unstable_block_add "$key"
-        usable=0
-      fi
-      if [ "$usable" = 1 ] && [ "$REASON" = "quota" ] && [ -n "$stable_egress" ]; then
-        _ek=$(egress_bl_egress_key "$stable_egress" 2>/dev/null || true)
-        if [ -n "$_ek" ] && quota_blocked "$_ek"; then
-          echo "rotate: candidate $kind $target exits via quota-limited egress=$_ek; skipping (already tried this run)"
-          skipped_quota=$((skipped_quota + 1))
-          unstable_block_add "$key"
-          usable=0
-        fi
-      fi
-      if [ "$usable" = 1 ]; then
-        B_STABLE[$j]="$stable_egress"
-        if [ "$first_usable" -lt 0 ]; then
-          first_usable=$j
-        else
-          usable_keys+=("$key")
-        fi
-      fi
-    else
-      failed_egress=""
-      if [ "$kind" = "direct" ]; then
-        failed_egress="$DIRECT_IP"
-      elif [ "$why" = "quota" ] || [ "$why" = "body_error" ] || [ "$why" = "edge_blocked" ]; then
-        failed_egress=$(egress_candidate_ip "$kind" "$target" 2>/dev/null || true)
-      fi
-      # R3084: a quota 429 carries the provider's real reset window. Use the
-      # longer of the 30m floor and Retry-After, exactly like select-proxy.sh.
-      fail_ttl="$TTL"
-      bl_reason="$why"
-      if [ "$why" = "edge_blocked" ]; then
-        # R3563: same 6h horizon and reason as the watcher's provider-auth ban,
-        # so the exit (not just this entry) is skipped by later rotations.
-        fail_ttl=21600
-        bl_reason="provider-auth-403-edge-ip"
-      fi
-      if [ "$why" = "quota" ] && [ -n "$ra" ] && [ "$ra" -gt "$fail_ttl" ] 2>/dev/null; then
-        fail_ttl="$ra"
-      fi
-      if [ "$why" = "rate_limit" ]; then
-        # R3794: a transient 429 proves the exit is alive; cool only this entry
-        # down for the hint (bounded), never for the run-scoped quota block.
-        _short_max="${EGRESS_SHORT_RETRY_MAX:-300}"
-        case "$_short_max" in ''|*[!0-9]*) _short_max=300 ;; esac
-        fail_ttl=60
-        if [ -n "$ra" ] && [ "$ra" -gt "$fail_ttl" ] 2>/dev/null \
-           && [ "$ra" -le "$_short_max" ] 2>/dev/null; then
-          fail_ttl="$ra"
-        fi
-      fi
-      if [ "$why" = "quota" ]; then
-        quota_fails=$((quota_fails + 1))
-        quota_block_add "$key"
-      else
-        other_fails=$((other_fails + 1))
-      fi
-      egress_bl_add "$key" "$failed_egress" "$bl_reason" "$fail_ttl" || true
-      if [ "$EGRESS_BLACKLIST_ENABLED" = "1" ]; then
-        echo "rotate: candidate $kind $target failed code=$code reason=$why egress=${failed_egress:-?} (blacklist ${fail_ttl}s${ra:+ retry_after=${ra}s})"
-      else
-        echo "rotate: candidate $kind $target failed code=$code reason=$why egress=${failed_egress:-?} (blacklist disabled)"
-      fi
-    fi
+    B_PROCESSED[$j]=0
   done
+  batch_ticks=0
+  # R3968: poll the whole batch instead of waiting on candidate 0 first. A
+  # hung/slow probe can no longer block a later candidate that already finished.
+  # Once any usable candidate completes, a short grace window lets earlier or
+  # same-batch candidates finish; then slow probes are stopped and reaped.
+  while :; do
+    for ((j = idx; j < b_end; j++)); do
+      [ "${B_PROCESSED[$j]}" = 1 ] && continue
+      out="${B_OUT[$j]}"; pid="${B_PID[$j]:-}"
+      if [ -e "${out}.done" ]; then
+        rotate_process_candidate "$j"
+      elif [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+        sleep 0.01
+        if [ -e "${out}.done" ]; then
+          rotate_process_candidate "$j"
+        else
+          rm -f "$out" "${B_META[$j]}" "${out}.done" "${out}.stable"
+          B_PROCESSED[$j]=1
+        fi
+      fi
+    done
+    pending=0
+    for ((j = idx; j < b_end; j++)); do
+      [ "${B_PROCESSED[$j]}" = 1 ] || pending=1
+    done
+    [ "$pending" = 0 ] && break
+    batch_ticks=$((batch_ticks + 1))
+    now_ns=$(date +%s%N 2>/dev/null || echo 0)
+    if [ "$first_usable" -ge 0 ]; then
+      if { [ "$now_ns" -gt 0 ] && [ "$now_ns" -ge "$grace_ns" ]; } || [ "$batch_ticks" -ge 8 ]; then
+        rotate_cleanup_batch_probes "$idx" "$b_end" "stopped slow probe after winner"
+        break
+      fi
+    elif { [ "$now_ns" -gt 0 ] && [ "$now_ns" -ge "$ROTATE_DEADLINE_NS" ]; } || [ "$batch_ticks" -ge 300 ]; then
+      deadline_hit=1
+      rotate_cleanup_batch_probes "$idx" "$b_end" "rotation budget ${ROTATE_BUDGET_S}s exhausted; stopping slow probe"
+      break
+    fi
+    sleep 0.05
+  done
+
+  if [ "$deadline_hit" = 1 ] && [ "$first_usable" -lt 0 ]; then
+    stop_scan=1
+  fi
+
+  if [ "$stop_scan" = 1 ]; then
+    echo "rotate: no candidate passed within ${ROTATE_BUDGET_S}s budget (quota_fails=$quota_fails other_fails=$other_fails skipped_quota=$skipped_quota)"
+    break
+  fi
 
   if [ "$first_usable" -ge 0 ]; then
     j=$first_usable

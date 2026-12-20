@@ -37,6 +37,9 @@ PORT = int(os.environ.get("EGRESS_LOCAL_PORT", "8089"))
 STATE_DIR = os.environ.get("EGRESS_STATE_DIR", "/tmp/egress")
 UPSTREAM_FILE = os.path.join(STATE_DIR, "upstream")
 EPOCH_FILE = os.path.join(STATE_DIR, "epoch")
+# R3968: written after the watcher observed the epoch and closed live tunnels.
+# egress-preflight-zengate.sh waits for this ack instead of a fixed 0.8s sleep.
+EPOCH_ACK_FILE = os.path.join(STATE_DIR, "epoch.ack")
 PROVIDER_HOSTS = {
     h.strip()
     for h in os.environ.get("EGRESS_PROVIDER_HOSTS", "opencode.ai,api.opencode.ai").split(",")
@@ -92,6 +95,19 @@ def close_all():
             pass
 
 
+def write_epoch_ack(e):
+    tmp = f"{EPOCH_ACK_FILE}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(str(e))
+        os.replace(tmp, EPOCH_ACK_FILE)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
 def watch_epoch():
     global current_epoch
     while True:
@@ -100,7 +116,8 @@ def watch_epoch():
             current_epoch = e
             print(f"epoch {e}: closing live tunnels", flush=True)
             close_all()
-        time.sleep(0.4)
+            write_epoch_ack(e)
+        time.sleep(0.05)
 
 
 def pipe(a, b, label, stats=None, key=None):
@@ -266,6 +283,7 @@ def main():
     global current_epoch
     os.makedirs(STATE_DIR, exist_ok=True)
     current_epoch = read_epoch()
+    write_epoch_ack(current_epoch)
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", PORT))
