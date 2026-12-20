@@ -68,6 +68,9 @@ eval "$hq"
 # caller's exact invocation and WATCH_LOG redirection without running the real
 # writer.
 STUB_DIR="$TD/scripts"
+EVID="$TD/quota-429-evidence.json"
+QUOTA_429_EVIDENCE_PATH="$EVID"
+export QUOTA_429_EVIDENCE_PATH
 STUB_CALLS="$TD/stub.calls"
 STUB_RC_FILE="$TD/stub.rc"
 WATCH_LOG="$TD/watch.log"
@@ -91,7 +94,8 @@ reset_state() {
   : > "$LOG"
   : > "$WATCH_LOG"
   : > "$STUB_CALLS"
-  rm -f "$STUB_RC_FILE"
+  rm -f "$STUB_RC_FILE" "$EVID"
+  unset GITHUB_RUN_ID
   SCRIPT_DIR="$STUB_DIR"
   NOW=$SEL_EPOCH
   selected_at=$SEL_EPOCH
@@ -226,6 +230,57 @@ reset_state
 handle_quota "$(qline "$AFTER_ISO" "provider_id=opencode, session=ses_AbCdEf")"
 ck "R3955: canonical 429 still acts and never invokes the writer" \
   "$(took_action && [ "$(stub_count)" -eq 0 ] && echo 0 || echo 1)"
+
+# ------------------------------------------- R3967 truncated sid resolution
+# The plugin log redacts session ids to 8 chars + ellipsis (`ses_Trun…`).
+# The extra-exit writer needs the full id from durable evidence, resolved only
+# when prefix + provider + current run identify exactly one session.
+write_evidence() { # sid provider run
+  jq -n --arg sid "$1" --arg prov "$2" --arg run "$3" \
+    '{run:$run,sessions:{($sid):{first429At:1,last429At:2,streak:2,run:$run,provider:$prov}}}' > "$EVID"
+}
+
+reset_state
+write_evidence ses_FullDirect01 opencode-x8 run-other
+handle_quota "$(extra_line ses_FullDirect01 opencode-x9)"
+ck "R3967: a complete valid session id still skips evidence resolution" \
+  "$(grep -qx 'only=ses_FullDirect01' "$STUB_CALLS" && [ "$(stub_count)" -eq 1 ] && echo 0 || echo 1)"
+
+reset_state
+write_evidence ses_TrunAlpha01 opencode-x9 run-trunc
+GITHUB_RUN_ID=run-trunc handle_quota "$(extra_line 'ses_Trun…' opencode-x9)"
+ck "R3967: truncated sid resolves uniquely from evidence (prefix+provider+run)" \
+  "$(grep -qx 'only=ses_TrunAlpha01' "$STUB_CALLS" && grep -qx 'reason=429-extra-exit' "$STUB_CALLS" && echo 0 || echo 1)"
+
+reset_state
+write_evidence ses_TrunAlpha01 opencode-x9 other-run
+handle_quota "$(extra_line 'ses_Trun…' opencode-x9)"
+ck "R3967: without GITHUB_RUN_ID the run filter is relaxed" \
+  "$(grep -qx 'only=ses_TrunAlpha01' "$STUB_CALLS" && echo 0 || echo 1)"
+
+reset_state
+write_evidence ses_TrunAlpha01 opencode-x9 other-run
+GITHUB_RUN_ID=current-run handle_quota "$(extra_line 'ses_Trun…' opencode-x9)"
+ck "R3967: evidence from another run does not resolve the sid" \
+  "$([ "$(stub_count)" -eq 0 ] && grep -q 'evidence match count=0' "$LOG" && echo 0 || echo 1)"
+
+reset_state
+write_evidence ses_TrunAlpha01 opencode-x8 run-trunc
+GITHUB_RUN_ID=run-trunc handle_quota "$(extra_line 'ses_Trun…' opencode-x9)"
+ck "R3967: evidence provider mismatch does not resolve the sid" \
+  "$([ "$(stub_count)" -eq 0 ] && grep -q 'evidence match count=0' "$LOG" && echo 0 || echo 1)"
+
+reset_state
+jq -n --arg a ses_TrunAlpha01 --arg b ses_TrunBeta02 --arg prov opencode-x9 --arg run run-trunc \
+  '{run:$run,sessions:{($a):{first429At:1,last429At:2,streak:2,run:$run,provider:$prov},($b):{first429At:1,last429At:2,streak:2,run:$run,provider:$prov}}}' > "$EVID"
+GITHUB_RUN_ID=run-trunc handle_quota "$(extra_line 'ses_Trun…' opencode-x9)"
+ck "R3967: ambiguous truncated sid fails closed (no writer call)" \
+  "$([ "$(stub_count)" -eq 0 ] && grep -q 'evidence match count=2' "$LOG" && echo 0 || echo 1)"
+
+reset_state
+GITHUB_RUN_ID=run-trunc handle_quota "$(extra_line 'ses_Trun…' opencode-x9)"
+ck "R3967: missing evidence fails closed (no writer call)" \
+  "$([ "$(stub_count)" -eq 0 ] && grep -q 'evidence match count=0' "$LOG" && echo 0 || echo 1)"
 
 reset_state
 handle_quota "src=auto-continue this_run=true upstream=direct"
