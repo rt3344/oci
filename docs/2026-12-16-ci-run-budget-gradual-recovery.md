@@ -1,6 +1,6 @@
-# CI 运行预算：渐进恢复与只计 OpenCode 运行（R3916 → R3952 → R3988）
+# CI 运行预算：渐进恢复与只计 OpenCode 运行（R3916 → R3952 → R3988 → R3989）
 
-日期：2026-12-16（R3916）；2026-12-17 更新（R3946 → R3952）；2026-12-21 更新（R3988，预算参数去硬编码）
+日期：2026-12-16（R3916）；2026-12-17 更新（R3946 → R3952）；2026-12-21 更新（R3988 预算参数去硬编码；R3989 自动启动时段参数化与窗口停止卡动态文案）
 
 ## 现行规则（R3952）
 
@@ -32,13 +32,15 @@
   通知）。若 attempt 被外部取消/杀掉而未写结束行，`failure_guard`
   用 `opencode-active-start -> OPENCODE_END_T0` 保守收尾，不把后续
   上传/发布/通知耗时计进 OpenCode 预算。
-- **自动启动避开 CST 23:00-08:00 与 12:00-14:00（R3978）**：自动启动
-  只允许在 CST（Asia/Shanghai，UTC+8，无夏令时）`08:00-12:00` 与
-  `14:00-23:00` 内进行；边界 `08:00`、`14:00` 允许，`12:00`、`23:00`
-  起禁止。手动 UI dispatch 与 Telegram `/start` 唤醒是显式用户启动，
-  只绕过启动时段闸，仍受运行预算门槛约束。判据是独立纯 helper
-  `scripts/start-window.sh`（非法输入非零退出），所有自动调用点对
-  缺失/失败/非法输出 fail-closed。
+- **自动启动避开配置的 CST 禁止时段（R3978/R3989）**：自动启动只允许在
+  `CI_AUTO_START_WINDOW_CST` 配置的 CST（Asia/Shanghai，UTC+8，无夏令时）
+  区间内进行（逗号分隔 `HH:MM-HH:MM`，代码兜底默认
+  `08:00-12:00,14:00-23:00`，`rt3344/oci` 仓库变量设为同值）。每个区间
+  按半开区间 `[start, end)` 判定：开始时刻允许、结束时刻起禁止。手动 UI
+  dispatch 与 Telegram `/start` 唤醒是显式用户启动，只绕过启动时段闸，
+  仍受运行预算门槛约束。判据是独立纯 helper `scripts/start-window.sh`
+  （非法输入/配置非零退出 fail-closed），所有自动调用点对缺失/失败/非法
+  输出 fail-closed。
 - 没有“整点重置”或 12h 窗口；旧 `CI_RUN_BUDGET_WINDOW_SECONDS`、
   `CI_RUN_BUDGET_EARLY_START_SECONDS`、`CI_RUN_BUDGET_MIN_START_SECONDS`
   不再读取。
@@ -52,11 +54,18 @@
 | `CI_RUN_BUDGET_TAIL_MARGIN_SECONDS` | `120` | 截止时间前留给收尾/抖动的余量；`>= limit` 时钳制为 `limit-1` |
 | `CI_RUN_BUDGET_AUTO_MIN_START_SECONDS` | `5400` | 自动启动所需最低剩余额度（攒满 90 分钟）；钳制在 `margin+1 .. limit` |
 | `CI_RUN_BUDGET_USER_MIN_START_SECONDS` | `1800` | 用户启动所需最低剩余额度（30 分钟）；钳制在 `margin+1 .. limit` |
+| `CI_AUTO_START_WINDOW_CST` | `08:00-12:00,14:00-23:00` | 自动启动允许的 CST 时段列表（`HH:MM-HH:MM`，逗号分隔）；非法配置 fail-closed |
 
 五个预算参数全部由仓库变量提供：`iterate.yml` / `watchdog.yml` 只透传
 `${{ vars.<NAME> }}`，不在工作流里重复写数字默认值；`run-budget.sh`
 的 `DEFAULT_*` 常量是唯一兜底与归一化来源，未设置或非法时使用上表
 兜底值（R3988）。运营配置以仓库变量为准。
+
+`CI_AUTO_START_WINDOW_CST` 同样由仓库变量提供：`iterate.yml` /
+`watchdog.yml` 只透传 `${{ vars.CI_AUTO_START_WINDOW_CST }}`；
+`start-window.sh` 的 `DEFAULT_WINDOW_CST` 是唯一兜底默认，未设置或为空时
+使用默认时段；格式非法（非 `HH:MM-HH:MM`）、越界、反向或时段重叠时非零
+退出 fail-closed（R3989）。
 
 脚本仍读取 `CI_RUN_BUDGET_LEDGER_VAR`（默认 `CI_RUN_BUDGET_LEDGER`）作为
 账本变量名。`check/reserve/finalize` 输出会打印实际生效的
@@ -148,7 +157,9 @@ CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github
 - R3978：自动启动时段 hold 与预算不足完全分离：`window_limit=true` /
   `window_resume_at` / `window_error` 独立输出，绝不误报
   `budget_limit`。停止卡标题为「⏳ 等待允许启动时段」（状态不可用时
-  「⚠ 启动时段状态不可用」），原因写明允许窗口与下次允许时间，并保留
+  「⚠ 启动时段状态不可用」），原因由
+  `start-window.sh wait-reason --resume-at ...` 按归一化后的窗口配置与
+  下次允许时间生成（工作流不重复窗口数字或时间格式化逻辑；R3989），并保留
   `本轮结束原因：` 行（新增启动前「不在允许启动时段，启动前检查未通过
   （OpenCode 未运行）」/「启动时段状态不可用，启动前检查未通过」）。
   启动前窗口 hold 不改变 `CI_FAIL_STREAK` / `CI_LOOP_PAUSED`；窗口 hold
@@ -204,8 +215,9 @@ CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github
 
 `watchdog.yml`：
 
-- 显式 checkout `ref: main`，与 iterate 一样只透传五个预算仓库变量，
-  兜底默认与归一化统一由 `run-budget.sh` 负责（R3988）；
+- 显式 checkout `ref: main`，与 iterate 一样只透传预算与启动时段仓库变量，
+  兜底默认与归一化统一由 `run-budget.sh` / `start-window.sh` 负责
+  （R3988/R3989）；
 - 先查 live run、窥视 `/start`、处理暂停/取消与 workflow 状态，再按
   来源选择预算模式（普通 tick `--mode auto`，`/start` 唤醒
   `--mode user`）。普通 tick 在预算检查前先检查启动时段，关闭/异常
@@ -247,6 +259,9 @@ CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github
 12:00、13:59/14:00、22:59/23:00、23:59/00:00、跨日与跨年、
 `next_at/next_at_cst`、UTC 映射）、非法参数/错误码、`round-end-reason.sh`
 窗口启动前原因与优先级，以及 iterate/watchdog/guard/sync 静态接线锁；
+R3989 增自定义时段/乱序归一/单时段跨日/非法配置 fail-closed、`wait-reason`
+动态窗口与预计时间，以及 iterate/watchdog 只透传仓库变量、通知与停止卡
+动态生成窗口文案的静态锁；
 `run-budget.test.sh` / `stale-run-guard.test.sh` / `tg-start-wake.test.sh`
 补充 window 与预算隔离、supersede 门禁与 `/start` 绕过的动态/静态验证；
 `relay-snapshot-wait.test.sh` 动态验证自动接力在窗口关闭时不补拍、不派发，

@@ -853,7 +853,8 @@ checks.append(('R3978: stop card separates window hold from budget and merges re
                and 'if [ "$window_limit" != "true" ] && [ "$relay_window_limit" = "true" ]; then' in stop_step
                and '⏳ 等待允许启动时段' in stop_step
                and '⚠ 启动时段状态不可用' in stop_step
-               and '不在允许自动启动时段（CST 08:00-12:00 / 14:00-23:00）' in stop_step
+               and 'start-window.sh" wait-reason --resume-at "${window_resume_at:-0}"' in stop_step
+               and '不在允许自动启动时段（CST' not in stop_step
                and 'RER_WINDOW_PRESTART_HOLD="$window_prestart_hold"' in stop_step
                and 'RER_WINDOW_ERROR="$window_error"' in stop_step))
 checks.append(('R3978: preflight gates automatic non-smoke runs on start-window before stale guard',

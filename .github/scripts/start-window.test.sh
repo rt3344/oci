@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# R3978: pure automatic-start window for CI + automatic-only wiring.
+# R3978/R3989: pure automatic-start window for CI + automatic-only wiring.
 #
-# Operator policy (2026-12-21): automatic CI starts must avoid CST 23:00-08:00
-# and 12:00-14:00. Allowed windows are CST 08:00-12:00 and 14:00-23:00.
-# Boundaries: 08:00/14:00 allowed; 12:00/23:00 blocked. Manual UI dispatch and
-# Telegram /start wake are explicit user starts and bypass only this window;
-# they still obey the run budget. Every auto path (watchdog, preflight,
-# reserve, relay, recovery, stale-run-guard replacement) is fail-closed on a
-# missing/failed/malformed window helper.
+# Allowed windows come from CI_AUTO_START_WINDOW_CST (comma-separated
+# HH:MM-HH:MM CST intervals; fallback default 08:00-12:00,14:00-23:00).
+# Boundaries are half-open [start, end). Manual UI dispatch and Telegram
+# /start wake are explicit user starts and bypass only this window; they still
+# obey the run budget. Every auto path (watchdog, preflight, reserve, relay,
+# recovery, stale-run-guard replacement) is fail-closed on a
+# missing/failed/malformed window helper or invalid window config.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 S="$HERE/start-window.sh"
@@ -112,6 +112,60 @@ ck "empty --now exits non-zero with error=invalid_now" \
 out=$(win --help 2>&1); rc=$?
 ck "--help documents usage and exits 0" \
   "$([ "$rc" -eq 0 ] && printf '%s' "$out" | grep -qF 'usage: start-window.sh' && echo 0 || echo 1)"
+
+# --- R3989: configurable windows + stop-card wait reason --------------------
+win_cfg() { local cfg="$1"; shift; env -i PATH="$PATH" CI_AUTO_START_WINDOW_CST="$cfg" bash "$S" "$@"; }
+
+epoch=$(cst_epoch "2026-12-21 09:00:00")
+out=$(win_cfg "09:00-11:30,15:00-22:00" --now "$epoch" 2>&1); rc=$?
+ck "R3989: custom window check exits 0" "$([ "$rc" -eq 0 ] && echo 0 || echo 1)"
+eq "R3989: custom window reports window list" "$(field "$out" window)" "CST 09:00-11:30,15:00-22:00"
+eq "R3989: custom window allows first interval start" "$(field "$out" allowed)" "true"
+ck "R3989: custom allowed reason names both intervals" \
+  "$(printf '%s' "$(field "$out" reason)" | grep -qF 'CST 09:00-11:30 / 15:00-22:00' && echo 0 || echo 1)"
+
+epoch=$(cst_epoch "2026-12-21 12:00:00")
+out=$(win_cfg "15:00-22:00,09:00-11:30" --now "$epoch" 2>&1); rc=$?
+eq "R3989: unordered config is normalized" "$(field "$out" window)" "CST 09:00-11:30,15:00-22:00"
+eq "R3989: custom gap is blocked" "$(field "$out" allowed)" "false"
+eq "R3989: custom gap next opening" "$(field "$out" next_at_cst)" "2026-12-21 15:00 CST"
+ck "R3989: custom blocked reason names complement windows" \
+  "$(printf '%s' "$out" | grep -qF '自动启动禁止时段（CST 22:00-09:00 / 11:30-15:00）' && echo 0 || echo 1)"
+
+epoch=$(cst_epoch "2026-12-21 22:00:00")
+out=$(win_cfg "08:00-20:00" --now "$epoch" 2>&1)
+eq "R3989: single interval config blocks after close" "$(field "$out" allowed)" "false"
+eq "R3989: single interval config rolls to next day" "$(field "$out" next_at_cst)" "2026-12-22 08:00 CST"
+ck "R3989: single interval blocked reason has one complement window" \
+  "$(printf '%s' "$out" | grep -qF '自动启动禁止时段（CST 20:00-08:00）' && echo 0 || echo 1)"
+
+for bad in "08:00" "12:00-08:00" "24:00-08:00" "08:00-12:00," "08:00-12:00,11:00-13:00" "08:00-12:00,08:15-09:00"; do
+  out=$(win_cfg "$bad" --now 1000 2>&1); rc=$?
+  ck "R3989: invalid config '$bad' exits non-zero with error=invalid_window" \
+    "$([ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q '^error=invalid_window$' && echo 0 || echo 1)"
+done
+out=$(env -i PATH="$PATH" CI_AUTO_START_WINDOW_CST="" bash "$S" --now "$(cst_epoch '2026-12-21 08:00:00')" 2>&1)
+eq "R3989: empty window config falls back to default" "$(field "$out" window)" "CST 08:00-12:00,14:00-23:00"
+
+out=$(env -i PATH="$PATH" TG_TZ=UTC bash "$S" wait-reason --resume-at 100000 2>&1); rc=$?
+ck "R3989: wait-reason exits 0" "$([ "$rc" -eq 0 ] && echo 0 || echo 1)"
+eq "R3989: wait-reason uses default window and formatted resume hint" "$out" \
+  "不在允许自动启动时段（CST 08:00-12:00 / 14:00-23:00），下次允许：1970-01-02 03:46 UTC"
+out=$(env -i PATH="$PATH" bash "$S" wait-reason 2>&1)
+eq "R3989: wait-reason omits hint without resume-at" "$out" \
+  "不在允许自动启动时段（CST 08:00-12:00 / 14:00-23:00）"
+out=$(env -i PATH="$PATH" CI_AUTO_START_WINDOW_CST="09:00-11:30,15:00-22:00" TG_TZ=UTC bash "$S" wait-reason --resume-at 100000 2>&1)
+eq "R3989: wait-reason uses configured windows" "$out" \
+  "不在允许自动启动时段（CST 09:00-11:30 / 15:00-22:00），下次允许：1970-01-02 03:46 UTC"
+out=$(env -i PATH="$PATH" TG_TZ=UTC bash "$S" wait-reason --resume-at abc 2>&1)
+eq "R3989: wait-reason ignores non-numeric resume-at" "$out" \
+  "不在允许自动启动时段（CST 08:00-12:00 / 14:00-23:00）"
+out=$(env -i PATH="$PATH" CI_AUTO_START_WINDOW_CST="bad" bash "$S" wait-reason 2>&1); rc=$?
+ck "R3989: wait-reason fails closed on invalid window config" \
+  "$([ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q '^error=invalid_window$' && echo 0 || echo 1)"
+out=$(env -i PATH="$PATH" bash "$S" wait-reason --resume-at 2>&1); rc=$?
+ck "R3989: wait-reason missing --resume-at value exits non-zero" \
+  "$([ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q '^error=missing_resume_at$' && echo 0 || echo 1)"
 
 # --- round-end reason integration (R3975 helper extended for windows) -------
 eq "R3978: window prestart hold reason" \
@@ -242,10 +296,26 @@ checks.append(("Notify loop stop receives failure_guard window outputs and relay
 checks.append(("stop card has window titles/reason distinct from budget",
                "⏳ 等待允许启动时段" in stop_step
                and "⚠ 启动时段状态不可用" in stop_step
-               and "不在允许自动启动时段（CST 08:00-12:00 / 14:00-23:00）" in stop_step
+               and 'start-window.sh" wait-reason --resume-at "${window_resume_at:-0}"' in stop_step
+               and "不在允许自动启动时段（CST" not in stop_step
                and "启动时段状态不可用，暂不自动启动（稍后自动重试）" in stop_step
                and "⏳ 等待运行预算恢复" in stop_step
                and "⚠ CI 运行预算暂不可用" in stop_step))
+checks.append(("R3989: iterate/watchdog pass the window repo var through without defaults",
+               "CI_AUTO_START_WINDOW_CST: ${{ vars.CI_AUTO_START_WINDOW_CST }}" in wf
+               and "CI_AUTO_START_WINDOW_CST: ${{ vars.CI_AUTO_START_WINDOW_CST }}" in wd
+               and "vars.CI_AUTO_START_WINDOW_CST ||" not in wf
+               and "vars.CI_AUTO_START_WINDOW_CST ||" not in wd))
+checks.append(("R3989: workflow notices derive window text from helper output",
+               "wwin=$(printf '%s\\n' \"$window_out\" | sed -n 's/^window=//p' | tail -1)" in wf
+               and "outside automatic start window (${wwin:-window unknown}); skipping this run" in wf
+               and 'win_window=$(field "$wout" window)' in wf
+               and "automatic start window closed (${win_window:-window unknown}); not reserving budget" in wf
+               and "wwin=$(printf '%s\\n' \"$window_out\" | sed -n 's/^window=//p' | tail -1)" in wd
+               and "outside automatic start window (${wwin:-window unknown}); watchdog will retry later" in wd))
+checks.append(("R3989: workflows do not hardcode the CST window schedule in runtime output",
+               "CST 08:00-12:00" not in wf
+               and "CST 08:00-12:00" not in wd))
 checks.append(("stop card appends 本轮结束原因 for budget OR window holds with RER window inputs",
                'if { [ "$budget_limit" = "true" ] || [ "$window_limit" = "true" ]; } && [ -n "$stop_round_reason" ]; then' in stop_step
                and 'RER_WINDOW_PRESTART_HOLD="$window_prestart_hold"' in stop_step
@@ -258,7 +328,7 @@ checks.append(("watchdog auto dispatch checks start-window before budget and dis
                and wd.index('if [ "$dispatch_src" = "auto" ]; then') < wd.index('run-budget.sh check --mode "$budget_mode"')
                and wd.index("start-window.sh") < wd.index("gh workflow run iterate.yml")))
 checks.append(("watchdog automatic window block/missing/failure skips dispatch cleanly",
-               "outside automatic start window (CST 08:00-12:00 / 14:00-23:00); watchdog will retry later" in wd
+               "outside automatic start window (${wwin:-window unknown}); watchdog will retry later" in wd
                and "start-window.sh missing; skipping automatic dispatch (fail-closed)" in wd
                and "start-window check failed; skipping automatic dispatch (fail-closed)" in wd
                and "start-window check returned no valid decision; skipping automatic dispatch (fail-closed)" in wd))

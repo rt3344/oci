@@ -87,6 +87,9 @@ env:
   CI_RUN_BUDGET_TAIL_MARGIN_SECONDS: ${{ vars.CI_RUN_BUDGET_TAIL_MARGIN_SECONDS }}
   CI_RUN_BUDGET_AUTO_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_AUTO_MIN_START_SECONDS }}
   CI_RUN_BUDGET_USER_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_USER_MIN_START_SECONDS }}
+  # R3978/R3989: automatic start windows come from the repository variable;
+  # start-window.sh owns the fallback default and fail-closed validation.
+  CI_AUTO_START_WINDOW_CST: ${{ vars.CI_AUTO_START_WINDOW_CST }}
   # R3946/R3958: internal dispatches (relay/recovery/watchdog) pass
   # start_source=auto; manual UI dispatches and watchdog /start wake default
   # to user. Missing/unknown values fail closed to auto. The 6h schedule trigger
@@ -166,9 +169,9 @@ jobs:
           # normal wait (watchdog checks again every 10 min) and must not pause
           # the loop. Automatic starts need >=90m; user starts need >=30m.
           # Smoke bypasses the limit.
-          # R3978: automatic starts must also fall inside the operator's CST
-          # windows (08:00-12:00 / 14:00-23:00). User starts (manual dispatch or
-          # Telegram /start wake) bypass this gate; smoke bypasses it too.
+          # R3978/R3989: automatic starts must also fall inside the configured
+          # CST windows (CI_AUTO_START_WINDOW_CST). User starts (manual dispatch
+          # or Telegram /start wake) bypass this gate; smoke bypasses it too.
           # Missing/failed/malformed helper fails closed.
           window_blocked=false
           if [ "${SMOKE:-false}" != "true" ] && [ "${CI_RUN_BUDGET_START_MODE:-auto}" = "auto" ]; then
@@ -179,7 +182,8 @@ jobs:
                 if [ "$wallow" = "false" ]; then
                   window_blocked=true
                   wnext=$(printf '%s\n' "$window_out" | sed -n 's/^next_at_cst=//p' | tail -1)
-                  echo "::notice::outside automatic start window (CST 08:00-12:00 / 14:00-23:00); skipping this run (next=${wnext:-unknown})"
+                  wwin=$(printf '%s\n' "$window_out" | sed -n 's/^window=//p' | tail -1)
+                  echo "::notice::outside automatic start window (${wwin:-window unknown}); skipping this run (next=${wnext:-unknown})"
                 elif [ "$wallow" != "true" ]; then
                   window_blocked=true
                   echo "::warning::start-window check returned no valid decision; skipping this run (fail-closed)"
@@ -591,7 +595,7 @@ jobs:
         run: timeout 300 bash .github/scripts/run-budget.test.sh
 
       - name: Self-test automatic start window
-        # R3978: CST 23:00-08:00 / 12:00-14:00 block, boundary matrix and
+        # R3978/R3989: configured CST window block, boundary matrix and
         # automatic-only wiring (manual UI + /start wake bypass).
         run: timeout 300 bash .github/scripts/start-window.test.sh
 
@@ -734,9 +738,10 @@ jobs:
           mode="${CI_RUN_BUDGET_START_MODE:-auto}"
           token="${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-1}-${now}"
           field() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | tail -1; }
-          # R3978: automatic starts are gated by the CST start window before
-          # any budget reservation. A window hold never reserves budget and is
-          # emitted separately so failure_guard does not misreport budget.
+          # R3978/R3989: automatic starts are gated by the configured CST
+          # start window before any budget reservation. A window hold never
+          # reserves budget and is emitted separately so failure_guard does not
+          # misreport budget.
           win_blocked=false
           win_next=""
           win_error="false"
@@ -750,7 +755,8 @@ jobs:
                 if [ "$wallow" = "false" ]; then
                   win_blocked=true
                   win_next=$(field "$wout" next_at)
-                  echo "::notice::automatic start window closed (CST 08:00-12:00 / 14:00-23:00); not reserving budget (next_at=${win_next:-unknown})"
+                  win_window=$(field "$wout" window)
+                  echo "::notice::automatic start window closed (${win_window:-window unknown}); not reserving budget (next_at=${win_next:-unknown})"
                 elif [ "$wallow" != "true" ]; then
                   win_blocked=true
                   win_error="true"
@@ -2379,11 +2385,11 @@ jobs:
             if [ "$window_error" = "true" ]; then
               reason="启动时段状态不可用，暂不自动启动（稍后自动重试）"
             else
-              resume_hint=""
-              if [ -n "$window_resume_at" ] && [ "$window_resume_at" -gt 0 ] 2>/dev/null; then
-                resume_hint=$(TZ="${TG_TZ:-Asia/Shanghai}" date -d "@$window_resume_at" '+%Y-%m-%d %H:%M %Z' 2>/dev/null || true)
+              window_reason=$(bash "$GITHUB_WORKSPACE/.github/scripts/start-window.sh" wait-reason --resume-at "${window_resume_at:-0}" 2>/dev/null || true)
+              if [ -z "$window_reason" ]; then
+                window_reason="不在允许自动启动时段，暂不自动启动（稍后自动重试）"
               fi
-              reason="不在允许自动启动时段（CST 08:00-12:00 / 14:00-23:00）${resume_hint:+，下次允许：$resume_hint}"
+              reason="$window_reason"
             fi
           elif [ "$budget_limit" = "true" ]; then
             if [ "$budget_error" = "true" ]; then

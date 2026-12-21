@@ -166,7 +166,9 @@ checks.append(("R3978: watchdog auto dispatch checks automatic start window befo
                and "start-window.sh" in wd
                and wd.index('if [ "$dispatch_src" = "auto" ]; then') < wd.index('run-budget.sh check --mode "$budget_mode" --repo "$repo"')
                and wd.index('run-budget.sh check --mode "$budget_mode" --repo "$repo"') < wd.index('gh workflow run iterate.yml')
-               and "outside automatic start window (CST 08:00-12:00 / 14:00-23:00); watchdog will retry later" in wd
+               and "outside automatic start window (${wwin:-window unknown}); watchdog will retry later" in wd
+               and "CI_AUTO_START_WINDOW_CST: ${{ vars.CI_AUTO_START_WINDOW_CST }}" in wd
+               and "vars.CI_AUTO_START_WINDOW_CST ||" not in wd
                and "start-window.sh missing; skipping automatic dispatch (fail-closed)" in wd))
 checks.append(("R3978: /start wake is a user start bypassing only the start-window gate",
                'dispatch_src="user"' in wd
