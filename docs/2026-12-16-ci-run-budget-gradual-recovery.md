@@ -1,14 +1,13 @@
-# CI 运行预算：渐进恢复与只计 OpenCode 运行（R3916 → R3952）
+# CI 运行预算：渐进恢复与只计 OpenCode 运行（R3916 → R3952 → R3988）
 
-日期：2026-12-16（R3916）；2026-12-17 更新（R3946 → R3952）
+日期：2026-12-16（R3916）；2026-12-17 更新（R3946 → R3952）；2026-12-21 更新（R3988，预算参数去硬编码）
 
 ## 现行规则（R3952）
 
 - 总预算 `CI_RUN_BUDGET_LIMIT_SECONDS` 默认 `5400` 秒（90 分钟）。
 - **渐进恢复**：每经过 `CI_RUN_BUDGET_RECOVERY_DIVISOR` 秒真实墙钟
-  恢复 1 秒预算（代码兜底默认 `10`；运行速率由仓库变量配置，不写死在
-  代码/工作流里，`rt3344/oci` 当前仓库变量设为 `8`，即每 8 秒恢复
-  1 秒；R3986）。运行中和空闲时都按真实时间恢复。
+  恢复 1 秒预算（由仓库变量配置；代码只保留未设置/非法时的兜底默认
+  `10`；R3986/R3988）。运行中和空闲时都按真实时间恢复。
 - **自动启动需要攒满 90 分钟**：schedule、watchdog 普通 tick、relay、
   clean recovery、stale-run-guard 替换派发都按 `--mode auto` 检查，
   必须满足 `remaining >= CI_RUN_BUDGET_AUTO_MIN_START_SECONDS`（默认
@@ -53,6 +52,11 @@
 | `CI_RUN_BUDGET_TAIL_MARGIN_SECONDS` | `120` | 截止时间前留给收尾/抖动的余量；`>= limit` 时钳制为 `limit-1` |
 | `CI_RUN_BUDGET_AUTO_MIN_START_SECONDS` | `5400` | 自动启动所需最低剩余额度（攒满 90 分钟）；钳制在 `margin+1 .. limit` |
 | `CI_RUN_BUDGET_USER_MIN_START_SECONDS` | `1800` | 用户启动所需最低剩余额度（30 分钟）；钳制在 `margin+1 .. limit` |
+
+五个预算参数全部由仓库变量提供：`iterate.yml` / `watchdog.yml` 只透传
+`${{ vars.<NAME> }}`，不在工作流里重复写数字默认值；`run-budget.sh`
+的 `DEFAULT_*` 常量是唯一兜底与归一化来源，未设置或非法时使用上表
+兜底值（R3988）。运营配置以仓库变量为准。
 
 脚本仍读取 `CI_RUN_BUDGET_LEDGER_VAR`（默认 `CI_RUN_BUDGET_LEDGER`）作为
 账本变量名。`check/reserve/finalize` 输出会打印实际生效的
@@ -129,10 +133,11 @@ CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github
 - 一轮正常结束但结算后预算不足时，`failure_guard` 通过统一的
   `emit_allow_relay` 抑制接力，输出 `budget_limit=true` 与
   `budget_resume_at/next_at`；停止卡标题为「⏳ 等待运行预算恢复」（状态
-  不可用时「⚠ CI 运行预算暂不可用」），正文按实际生效的
-  `CI_RUN_BUDGET_AUTO_MIN_START_SECONDS` 与
-  `CI_RUN_BUDGET_RECOVERY_DIVISOR` 动态生成「至少恢复 N 分钟/秒（每 R
-  秒恢复 1 秒）」，不硬编码恢复阈值/倍率（R3986），并给出预计时间。
+  不可用时「⚠ CI 运行预算暂不可用」），正文由
+  `run-budget.sh wait-reason --resume-at ...` 按归一化后的实际
+  `auto_min_start` / `recovery_divisor` 生成「至少恢复 N 分钟/秒（每 R
+  秒恢复 1 秒）」并加预计时间；工作流不重复默认值、阈值或倍率逻辑
+  （R3986/R3988）。
 - R3975：预算停止卡在保留上述预算 `原因：` 行的同时，紧接着标注
   `本轮结束原因：...`（仅 `budget_limit=true` 的预算卡）。原因由共享纯
   helper `scripts/round-end-reason.sh` 推导，与「Notify round end」卡的
@@ -199,7 +204,8 @@ CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github
 
 `watchdog.yml`：
 
-- 显式 checkout `ref: main`，使用与 iterate 相同的五个预算默认参数；
+- 显式 checkout `ref: main`，与 iterate 一样只透传五个预算仓库变量，
+  兜底默认与归一化统一由 `run-budget.sh` 负责（R3988）；
 - 先查 live run、窥视 `/start`、处理暂停/取消与 workflow 状态，再按
   来源选择预算模式（普通 tick `--mode auto`，`/start` 唤醒
   `--mode user`）。普通 tick 在预算检查前先检查启动时段，关闭/异常
@@ -220,6 +226,9 @@ CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github
   旧区间剪枝、损坏/超长区间与 API 失败 fail-closed；
 - `iterate.yml` 的 `OPENCODE_END_T0` 边界顺序、`watchdog.yml` 双模式
   预算门、`run-opencode.sh` 运行区间记录与 `stale-run-guard.sh` 来源标记；
+- R3988：`wait-reason` 动态阈值/倍率/预计时间、非整分钟显示秒、非法倍率
+  归一化、环境未设置时回落单一默认常量，以及工作流零硬编码默认值、
+  停止卡调用 helper 的静态锁；
 - R3975：`round-end-reason.sh` 各结束原因/无健康回合/干净恢复/watcher/
   配额 429/reset hint/启动前 hold 动态判定，以及停止卡预算行 + `本轮结束
   原因：` 渲染、env 接线和真实暂停不误标；

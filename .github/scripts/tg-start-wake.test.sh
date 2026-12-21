@@ -155,9 +155,10 @@ checks.append(("/start wake is a user start and normal watchdog dispatch is auto
 checks.append(("/start wake gets the 30m user gate and normal tick the 90m auto gate",
                'CI_RUN_BUDGET_AUTO_MIN_START_SECONDS' in wd
                and 'CI_RUN_BUDGET_USER_MIN_START_SECONDS' in wd
-               and 'CI_RUN_BUDGET_LIMIT_SECONDS: ${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS || \'5400\' }}' in wd
-               and 'CI_RUN_BUDGET_AUTO_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_AUTO_MIN_START_SECONDS || \'5400\' }}' in wd
-               and 'CI_RUN_BUDGET_USER_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_USER_MIN_START_SECONDS || \'1800\' }}' in wd))
+               and 'CI_RUN_BUDGET_LIMIT_SECONDS: ${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS }}' in wd
+               and 'CI_RUN_BUDGET_AUTO_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_AUTO_MIN_START_SECONDS }}' in wd
+               and 'CI_RUN_BUDGET_USER_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_USER_MIN_START_SECONDS }}' in wd
+               and 'vars.CI_RUN_BUDGET_LIMIT_SECONDS ||' not in wd))
 checks.append(("self-test is registered in iterate.yml with a wall-clock cap",
                'timeout 300 bash .github/scripts/tg-start-wake.test.sh' in wf))
 checks.append(("R3978: watchdog auto dispatch checks automatic start window before budget and dispatch",

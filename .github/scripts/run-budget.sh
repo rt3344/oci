@@ -28,11 +28,18 @@
 # launch time: floor((allowance - margin) * R / (R - 1)). Setup/teardown wall
 # time is not charged and does not shrink the round deadline.
 #
+# Operator knobs (CI_RUN_BUDGET_LIMIT_SECONDS, CI_RUN_BUDGET_RECOVERY_DIVISOR,
+# CI_RUN_BUDGET_TAIL_MARGIN_SECONDS, CI_RUN_BUDGET_AUTO_MIN_START_SECONDS,
+# CI_RUN_BUDGET_USER_MIN_START_SECONDS) come from repository variables; the
+# DEFAULT_* constants below are only single-source fallbacks when unset/invalid.
+# Callers must not duplicate those defaults.
+#
 # Usage:
-#   run-budget.sh check    [--repo owner/repo] [--now epoch] [--mode auto|user]
-#   run-budget.sh reserve  [--repo owner/repo] [--now epoch] [--mode auto|user] [--current epoch] [--token id]
-#   run-budget.sh finalize [--repo owner/repo] [--now epoch] [--mode auto|user] --token id
-#                          [--start epoch --end epoch | --intervals "s:e;s:e;..."]
+#   run-budget.sh check      [--repo owner/repo] [--now epoch] [--mode auto|user]
+#   run-budget.sh reserve    [--repo owner/repo] [--now epoch] [--mode auto|user] [--current epoch] [--token id]
+#   run-budget.sh finalize   [--repo owner/repo] [--now epoch] [--mode auto|user] --token id
+#                            [--start epoch --end epoch | --intervals "s:e;s:e;..."]
+#   run-budget.sh wait-reason [--resume-at epoch] [--mode auto|user]
 #
 # --mode defaults to auto (the stricter gate); user starts must pass --mode user.
 # --current is accepted as a compatibility no-op. Output is key=value on
@@ -43,12 +50,18 @@ set -uo pipefail
 CMD="${1:-}"
 [ $# -gt 0 ] && shift
 
+DEFAULT_LIMIT=5400
+DEFAULT_RECOVERY_DIVISOR=10
+DEFAULT_MARGIN=120
+DEFAULT_AUTO_MIN=5400
+DEFAULT_USER_MIN=1800
+
 VAR="${CI_RUN_BUDGET_LEDGER_VAR:-CI_RUN_BUDGET_LEDGER}"
-LIMIT="${CI_RUN_BUDGET_LIMIT_SECONDS:-5400}"
-RECOVERY_DIVISOR="${CI_RUN_BUDGET_RECOVERY_DIVISOR:-10}"
-MARGIN="${CI_RUN_BUDGET_TAIL_MARGIN_SECONDS:-120}"
-AUTO_MIN="${CI_RUN_BUDGET_AUTO_MIN_START_SECONDS:-5400}"
-USER_MIN="${CI_RUN_BUDGET_USER_MIN_START_SECONDS:-1800}"
+LIMIT="${CI_RUN_BUDGET_LIMIT_SECONDS:-$DEFAULT_LIMIT}"
+RECOVERY_DIVISOR="${CI_RUN_BUDGET_RECOVERY_DIVISOR:-$DEFAULT_RECOVERY_DIVISOR}"
+MARGIN="${CI_RUN_BUDGET_TAIL_MARGIN_SECONDS:-$DEFAULT_MARGIN}"
+AUTO_MIN="${CI_RUN_BUDGET_AUTO_MIN_START_SECONDS:-$DEFAULT_AUTO_MIN}"
+USER_MIN="${CI_RUN_BUDGET_USER_MIN_START_SECONDS:-$DEFAULT_USER_MIN}"
 REPO="${GITHUB_REPOSITORY:-}"
 NOW_ARG="${CI_RUN_BUDGET_NOW:-}"
 TOKEN="${CI_RUN_BUDGET_TOKEN:-}"
@@ -58,6 +71,7 @@ INTV_ARG=""
 INTV_GIVEN=0
 GATE="${CI_RUN_BUDGET_MODE:-auto}"
 CUR_ARG=""
+RESUME_AT=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -69,6 +83,7 @@ while [ $# -gt 0 ]; do
     --now)   NOW_ARG="${2:-}"; shift 2 ;;
     --mode)  GATE="${2:-}"; shift 2 ;;
     --current) CUR_ARG="${2:-}"; shift 2 ;;
+    --resume-at) RESUME_AT="${2:-}"; shift 2 ;;
     *)
       echo "run-budget: unknown argument: $1" >&2
       exit 64
@@ -77,9 +92,9 @@ while [ $# -gt 0 ]; do
 done
 
 case "$CMD" in
-  check|reserve|finalize) ;;
+  check|reserve|finalize|wait-reason) ;;
   *)
-    echo "run-budget: usage: $0 check|reserve|finalize [options]" >&2
+    echo "run-budget: usage: $0 check|reserve|finalize|wait-reason [options]" >&2
     exit 64
     ;;
 esac
@@ -98,16 +113,16 @@ case "$CUR_ARG" in
     ;;
 esac
 
-case "$LIMIT" in ''|*[!0-9]*) LIMIT=5400 ;; esac
-[ "$LIMIT" -gt 0 ] 2>/dev/null || LIMIT=5400
-case "$RECOVERY_DIVISOR" in ''|*[!0-9]*) RECOVERY_DIVISOR=10 ;; esac
-if [ "$RECOVERY_DIVISOR" -lt 2 ] 2>/dev/null; then RECOVERY_DIVISOR=10; fi
-case "$MARGIN" in ''|*[!0-9]*) MARGIN=120 ;; esac
+case "$LIMIT" in ''|*[!0-9]*) LIMIT=$DEFAULT_LIMIT ;; esac
+[ "$LIMIT" -gt 0 ] 2>/dev/null || LIMIT=$DEFAULT_LIMIT
+case "$RECOVERY_DIVISOR" in ''|*[!0-9]*) RECOVERY_DIVISOR=$DEFAULT_RECOVERY_DIVISOR ;; esac
+if [ "$RECOVERY_DIVISOR" -lt 2 ] 2>/dev/null; then RECOVERY_DIVISOR=$DEFAULT_RECOVERY_DIVISOR; fi
+case "$MARGIN" in ''|*[!0-9]*) MARGIN=$DEFAULT_MARGIN ;; esac
 # A tail margin >= the limit could never launch; clamp to limit-1 (0 when
 # limit=1) so custom test/operator values still have a well-defined decision.
 if [ "$MARGIN" -ge "$LIMIT" ]; then MARGIN=$((LIMIT - 1)); fi
-case "$AUTO_MIN" in ''|*[!0-9]*) AUTO_MIN=5400 ;; esac
-case "$USER_MIN" in ''|*[!0-9]*) USER_MIN=1800 ;; esac
+case "$AUTO_MIN" in ''|*[!0-9]*) AUTO_MIN=$DEFAULT_AUTO_MIN ;; esac
+case "$USER_MIN" in ''|*[!0-9]*) USER_MIN=$DEFAULT_USER_MIN ;; esac
 # A launch always needs allowance > margin (else zero runway). Keep both
 # thresholds above that floor and never above the cap.
 _floor=$((MARGIN + 1))
@@ -115,6 +130,27 @@ if [ "$AUTO_MIN" -lt "$_floor" ]; then AUTO_MIN="$_floor"; fi
 if [ "$USER_MIN" -lt "$_floor" ]; then USER_MIN="$_floor"; fi
 if [ "$AUTO_MIN" -gt "$LIMIT" ]; then AUTO_MIN="$LIMIT"; fi
 if [ "$USER_MIN" -gt "$LIMIT" ]; then USER_MIN="$LIMIT"; fi
+
+if [ "$CMD" = "wait-reason" ]; then
+  if [ "$AUTO_MIN" -ge 60 ] && [ $((AUTO_MIN % 60)) -eq 0 ]; then
+    _need="$((AUTO_MIN / 60)) 分钟"
+  else
+    _need="${AUTO_MIN} 秒"
+  fi
+  _hint=""
+  case "$RESUME_AT" in
+    ''|*[!0-9]*) ;;
+    *)
+      if [ "$RESUME_AT" -gt 0 ]; then
+        _hint=$(TZ="${TG_TZ:-Asia/Shanghai}" date -d "@$RESUME_AT" '+%Y-%m-%d %H:%M %Z' 2>/dev/null || true)
+      fi
+      ;;
+  esac
+  printf '自动续跑需剩余运行预算至少恢复 %s（每 %s 秒恢复 1 秒）' "$_need" "$RECOVERY_DIVISOR"
+  [ -z "$_hint" ] || printf '（预计 %s）' "$_hint"
+  printf '\n'
+  exit 0
+fi
 
 case "$NOW_ARG" in
   ''|*[!0-9]*) NOW=$(date +%s) ;;

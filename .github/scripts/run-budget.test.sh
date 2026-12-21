@@ -116,6 +116,29 @@ reset_case() {
   VARNAME=CI_RUN_BUDGET_LEDGER; GH_GET_FAIL=0; GH_SET_FAIL=0
 }
 
+# --- R3988: stop-card wait reason comes from helper normalized config ------
+reset_case
+DIV=8; AUTO_MIN=5400
+out=$(TG_TZ=UTC run_rb wait-reason --resume-at 100000 2>&1); rc=$?
+eq "R3988: wait-reason exits 0 without touching gh" "$rc" "0"
+eq "R3988: wait-reason includes dynamic threshold/divisor/resume hint" \
+  "$out" "自动续跑需剩余运行预算至少恢复 90 分钟（每 8 秒恢复 1 秒）（预计 $(TZ=UTC date -d @100000 '+%Y-%m-%d %H:%M %Z')）"
+reset_case
+DIV=8
+out=$(run_rb wait-reason 2>&1)
+eq "R3988: wait-reason omits hint when resume_at is absent" \
+  "$out" "自动续跑需剩余运行预算至少恢复 90 分钟（每 8 秒恢复 1 秒）"
+reset_case
+MARGIN=0; AUTO_MIN=90; DIV=bad
+out=$(run_rb wait-reason 2>&1)
+eq "R3988: wait-reason uses seconds for non-minute threshold and normalizes invalid divisor" \
+  "$out" "自动续跑需剩余运行预算至少恢复 90 秒（每 10 秒恢复 1 秒）"
+out=$(env -u CI_RUN_BUDGET_LIMIT_SECONDS -u CI_RUN_BUDGET_RECOVERY_DIVISOR \
+  -u CI_RUN_BUDGET_TAIL_MARGIN_SECONDS -u CI_RUN_BUDGET_AUTO_MIN_START_SECONDS \
+  -u CI_RUN_BUDGET_USER_MIN_START_SECONDS bash "$B" wait-reason 2>&1)
+eq "R3988: wait-reason falls back to single-source defaults when env is unset" \
+  "$out" "自动续跑需剩余运行预算至少恢复 90 分钟（每 10 秒恢复 1 秒）"
+
 # --- empty / missing ledger -------------------------------------------------
 reset_case
 out=$(run_rb check --now 100000 2>&1); rc=$?
@@ -566,12 +589,13 @@ eq "R3975: zero retry_after yields no reset epoch" "$(field "$rf" reset_epoch)" 
 eq "R3975: missing retry_after yields no reset hint" "$(field "$rf" reset_hint)" ""
 
 # --- workflow wiring: env defaults, sources and gates -----------------------
-ck "iterate.yml defines the five budget knobs with defaults 5400/10/120/5400/1800" \
-  "$(grep -qF "CI_RUN_BUDGET_LIMIT_SECONDS: \${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS || '5400' }}" "$WF" \
-    && grep -qF "CI_RUN_BUDGET_RECOVERY_DIVISOR: \${{ vars.CI_RUN_BUDGET_RECOVERY_DIVISOR || '10' }}" "$WF" \
-    && grep -qF "CI_RUN_BUDGET_TAIL_MARGIN_SECONDS: \${{ vars.CI_RUN_BUDGET_TAIL_MARGIN_SECONDS || '120' }}" "$WF" \
-    && grep -qF "CI_RUN_BUDGET_AUTO_MIN_START_SECONDS: \${{ vars.CI_RUN_BUDGET_AUTO_MIN_START_SECONDS || '5400' }}" "$WF" \
-    && grep -qF "CI_RUN_BUDGET_USER_MIN_START_SECONDS: \${{ vars.CI_RUN_BUDGET_USER_MIN_START_SECONDS || '1800' }}" "$WF" \
+ck "iterate.yml pipes the five budget knobs from repo vars without hardcoded defaults" \
+  "$(grep -qF 'CI_RUN_BUDGET_LIMIT_SECONDS: ${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS }}' "$WF" \
+    && grep -qF 'CI_RUN_BUDGET_RECOVERY_DIVISOR: ${{ vars.CI_RUN_BUDGET_RECOVERY_DIVISOR }}' "$WF" \
+    && grep -qF 'CI_RUN_BUDGET_TAIL_MARGIN_SECONDS: ${{ vars.CI_RUN_BUDGET_TAIL_MARGIN_SECONDS }}' "$WF" \
+    && grep -qF 'CI_RUN_BUDGET_AUTO_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_AUTO_MIN_START_SECONDS }}' "$WF" \
+    && grep -qF 'CI_RUN_BUDGET_USER_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_USER_MIN_START_SECONDS }}' "$WF" \
+    && ! grep -Eq 'CI_RUN_BUDGET_(LIMIT_SECONDS|RECOVERY_DIVISOR|TAIL_MARGIN_SECONDS|AUTO_MIN_START_SECONDS|USER_MIN_START_SECONDS):.*\|\|' "$WF" \
     && echo 0 || echo 1)"
 ck "no old MIN_START/WINDOW/EARLY_START knob remains in workflows/helper" \
   "$(! grep -q 'CI_RUN_BUDGET_WINDOW_SECONDS\|CI_RUN_BUDGET_EARLY_START_SECONDS\|CI_RUN_BUDGET_MIN_START_SECONDS' "$WF" "$WD" "$B" "$RO" && echo 0 || echo 1)"
@@ -688,10 +712,11 @@ checks.append(('budget gate suppresses allow_relay and emits budget_limit',
 checks.append(('recovery dispatch is blocked when budget is exhausted',
                'if [ "$budget_exhausted" = "true" ]; then' in fg
                and 'not dispatching clean recovery' in fg))
-checks.append(('R3986: stop card derives recovery divisor/threshold from env instead of hardcoding',
-               'budget_div="${CI_RUN_BUDGET_RECOVERY_DIVISOR:-10}"' in wf
-               and 'budget_need_s="${CI_RUN_BUDGET_AUTO_MIN_START_SECONDS:-5400}"' in wf
-               and '自动续跑需剩余运行预算至少恢复 ${budget_need}（每 ${budget_div} 秒恢复 1 秒）' in wf
+checks.append(('R3988: stop card delegates wait reason to helper, no hardcoded numbers',
+               'run-budget.sh" wait-reason --resume-at "${budget_resume_at:-0}"' in wf
+               and 'budget_div=' not in wf
+               and 'budget_need_s=' not in wf
+               and '自动续跑需剩余运行预算至少恢复 ${budget_need}' not in wf
                and '⏳ 等待运行预算恢复' in wf
                and '⚠ CI 运行预算暂不可用' in wf))
 checks.append(('old stop card budget wording is gone',
@@ -709,13 +734,14 @@ checks.append(('both iterate auto-dispatch calls carry start_source=auto',
                    for m in re.finditer(r'gh workflow run iterate\.yml', wf))))
 
 # Watchdog wiring and env defaults.
-checks.append(('watchdog configures the five budget knobs with new defaults',
+checks.append(('R3988: watchdog pipes the five budget knobs from repo vars without defaults',
                all(x in wd for x in (
-                   "CI_RUN_BUDGET_LIMIT_SECONDS: ${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS || '5400' }}",
-                   "CI_RUN_BUDGET_RECOVERY_DIVISOR: ${{ vars.CI_RUN_BUDGET_RECOVERY_DIVISOR || '10' }}",
-                   "CI_RUN_BUDGET_TAIL_MARGIN_SECONDS: ${{ vars.CI_RUN_BUDGET_TAIL_MARGIN_SECONDS || '120' }}",
-                   "CI_RUN_BUDGET_AUTO_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_AUTO_MIN_START_SECONDS || '5400' }}",
-                   "CI_RUN_BUDGET_USER_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_USER_MIN_START_SECONDS || '1800' }}"))))
+                   'CI_RUN_BUDGET_LIMIT_SECONDS: ${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS }}',
+                   'CI_RUN_BUDGET_RECOVERY_DIVISOR: ${{ vars.CI_RUN_BUDGET_RECOVERY_DIVISOR }}',
+                   'CI_RUN_BUDGET_TAIL_MARGIN_SECONDS: ${{ vars.CI_RUN_BUDGET_TAIL_MARGIN_SECONDS }}',
+                   'CI_RUN_BUDGET_AUTO_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_AUTO_MIN_START_SECONDS }}',
+                   'CI_RUN_BUDGET_USER_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_USER_MIN_START_SECONDS }}'))
+               and not re.search(r'CI_RUN_BUDGET_(?:LIMIT_SECONDS|RECOVERY_DIVISOR|TAIL_MARGIN_SECONDS|AUTO_MIN_START_SECONDS|USER_MIN_START_SECONDS):.*\|\|', wd)))
 checks.append(('watchdog checks out the budget helper from main',
                'uses: actions/checkout@v4' in wd and 'ref: main' in wd))
 checks.append(('watchdog uses auto mode normally and user mode for /start wake',

@@ -78,16 +78,15 @@ env:
   SESSIONS_REPO: ${{ vars.SESSIONS_REPO }}
   SESSIONS_DIR: /home/runner/work/sessions
   TARGETS_DIR: /home/runner/work/targets
-  # R3952: gradual run-time budget recovers 1s per 10s of elapsed wall time
-  # (running or idle). Automatic starts (relay, recovery, watchdog) need
-  # >=90m accumulated allowance; user starts (manual dispatch or Telegram
-  # /start) need >=30m. There is no reset bypass. Only actual OpenCode runtime
-  # is charged at finalize.
-  CI_RUN_BUDGET_LIMIT_SECONDS: ${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS || '5400' }}
-  CI_RUN_BUDGET_RECOVERY_DIVISOR: ${{ vars.CI_RUN_BUDGET_RECOVERY_DIVISOR || '10' }}
-  CI_RUN_BUDGET_TAIL_MARGIN_SECONDS: ${{ vars.CI_RUN_BUDGET_TAIL_MARGIN_SECONDS || '120' }}
-  CI_RUN_BUDGET_AUTO_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_AUTO_MIN_START_SECONDS || '5400' }}
-  CI_RUN_BUDGET_USER_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_USER_MIN_START_SECONDS || '1800' }}
+  # R3952/R3988: all budget knobs come from repository variables; no numeric
+  # defaults are duplicated here. run-budget.sh is the single source of
+  # fallback defaults/normalization. Automatic starts need the auto threshold,
+  # user starts need the user threshold; only actual OpenCode runtime is charged.
+  CI_RUN_BUDGET_LIMIT_SECONDS: ${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS }}
+  CI_RUN_BUDGET_RECOVERY_DIVISOR: ${{ vars.CI_RUN_BUDGET_RECOVERY_DIVISOR }}
+  CI_RUN_BUDGET_TAIL_MARGIN_SECONDS: ${{ vars.CI_RUN_BUDGET_TAIL_MARGIN_SECONDS }}
+  CI_RUN_BUDGET_AUTO_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_AUTO_MIN_START_SECONDS }}
+  CI_RUN_BUDGET_USER_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_USER_MIN_START_SECONDS }}
   # R3946/R3958: internal dispatches (relay/recovery/watchdog) pass
   # start_source=auto; manual UI dispatches and watchdog /start wake default
   # to user. Missing/unknown values fail closed to auto. The 6h schedule trigger
@@ -2390,21 +2389,11 @@ jobs:
             if [ "$budget_error" = "true" ]; then
               reason="运行预算状态不可用，暂不接力（稍后自动重试）"
             else
-              resume_hint=""
-              budget_div="${CI_RUN_BUDGET_RECOVERY_DIVISOR:-10}"
-              case "$budget_div" in ''|*[!0-9]*) budget_div=10 ;; esac
-              [ "$budget_div" -ge 2 ] 2>/dev/null || budget_div=10
-              budget_need_s="${CI_RUN_BUDGET_AUTO_MIN_START_SECONDS:-5400}"
-              case "$budget_need_s" in ''|*[!0-9]*) budget_need_s=5400 ;; esac
-              if [ "$budget_need_s" -ge 60 ] && [ $((budget_need_s % 60)) -eq 0 ]; then
-                budget_need="$((budget_need_s / 60)) 分钟"
-              else
-                budget_need="${budget_need_s} 秒"
+              budget_reason=$(bash "$GITHUB_WORKSPACE/.github/scripts/run-budget.sh" wait-reason --resume-at "${budget_resume_at:-0}" 2>/dev/null || true)
+              if [ -z "$budget_reason" ]; then
+                budget_reason="运行预算不足，暂不自动续跑（稍后自动重试）"
               fi
-              if [ -n "$budget_resume_at" ] && [ "$budget_resume_at" -gt 0 ] 2>/dev/null; then
-                resume_hint=$(TZ="${TG_TZ:-Asia/Shanghai}" date -d "@$budget_resume_at" '+%Y-%m-%d %H:%M %Z' 2>/dev/null || true)
-              fi
-              reason="自动续跑需剩余运行预算至少恢复 ${budget_need}（每 ${budget_div} 秒恢复 1 秒）${resume_hint:+（预计 $resume_hint）}"
+              reason="$budget_reason"
             fi
           elif [ "$recovery_dispatched" = "true" ]; then
             # R2755: the clean recovery run is the successor; do NOT claim the
