@@ -13,9 +13,9 @@ name: iterate-watchdog
 # iterate.yml stays manual/relay/watchdog dispatched (no schedule); this
 # watchdog keeps the every-10-minute schedule as the auto-start bootstrap and
 # remains manually dispatchable via `gh workflow run watchdog.yml --ref main`.
-# R3978 (2026-12-21): automatic CI starts must avoid CST 23:00-08:00 and
-# 12:00-14:00 (allowed 08:00-12:00 / 14:00-23:00); /start wake stays a user
-# start and bypasses only that window gate, not the budget gate.
+# R3978/R3989 (2026-12-21): automatic CI starts follow CI_AUTO_START_WINDOW_CST
+# (start-window.sh owns the fallback default and validation); /start wake stays
+# a user start and bypasses only that window gate, not the budget gate.
 on:
   schedule:
     - cron: "*/10 * * * *"
@@ -39,6 +39,9 @@ env:
   CI_RUN_BUDGET_TAIL_MARGIN_SECONDS: ${{ vars.CI_RUN_BUDGET_TAIL_MARGIN_SECONDS }}
   CI_RUN_BUDGET_AUTO_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_AUTO_MIN_START_SECONDS }}
   CI_RUN_BUDGET_USER_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_USER_MIN_START_SECONDS }}
+  # R3978/R3989: automatic start windows come from the repository variable;
+  # start-window.sh owns the fallback default and fail-closed validation.
+  CI_AUTO_START_WINDOW_CST: ${{ vars.CI_AUTO_START_WINDOW_CST }}
 
 jobs:
   sync:
@@ -174,10 +177,10 @@ jobs:
             dispatch_src="user"
             budget_mode="user"
           fi
-          # R3978: automatic starts must avoid CST 23:00-08:00 and 12:00-14:00
-          # (allowed CST 08:00-12:00 / 14:00-23:00). This gate runs before the
-          # budget check; missing/failed/malformed helper fails closed idle.
-          # /start wake is an explicit user start and bypasses only this gate.
+          # R3978/R3989: automatic starts must fall inside the configured CST
+          # windows (CI_AUTO_START_WINDOW_CST). This gate runs before the budget
+          # check; missing/failed/malformed helper fails closed idle. /start
+          # wake is an explicit user start and bypasses only this gate.
           if [ "$dispatch_src" = "auto" ]; then
             if [ -f .github/scripts/start-window.sh ]; then
               if window_out=$(bash .github/scripts/start-window.sh 2>&1); then
@@ -185,7 +188,8 @@ jobs:
                 wallow=$(printf '%s\n' "$window_out" | sed -n 's/^allowed=//p' | tail -1)
                 if [ "$wallow" = "false" ]; then
                   wnext=$(printf '%s\n' "$window_out" | sed -n 's/^next_at_cst=//p' | tail -1)
-                  echo "::notice::outside automatic start window (CST 08:00-12:00 / 14:00-23:00); watchdog will retry later (next=${wnext:-unknown})"
+                  wwin=$(printf '%s\n' "$window_out" | sed -n 's/^window=//p' | tail -1)
+                  echo "::notice::outside automatic start window (${wwin:-window unknown}); watchdog will retry later (next=${wnext:-unknown})"
                   exit 0
                 elif [ "$wallow" != "true" ]; then
                   echo "::warning::start-window check returned no valid decision; skipping automatic dispatch (fail-closed)"
