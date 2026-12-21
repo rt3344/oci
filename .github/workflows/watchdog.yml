@@ -13,6 +13,9 @@ name: iterate-watchdog
 # iterate.yml stays manual/relay/watchdog dispatched (no schedule); this
 # watchdog keeps the every-10-minute schedule as the auto-start bootstrap and
 # remains manually dispatchable via `gh workflow run watchdog.yml --ref main`.
+# R3978 (2026-12-21): automatic CI starts must avoid CST 23:00-08:00 and
+# 12:00-14:00 (allowed 08:00-12:00 / 14:00-23:00); /start wake stays a user
+# start and bypasses only that window gate, not the budget gate.
 on:
   schedule:
     - cron: "*/10 * * * *"
@@ -166,15 +169,44 @@ jobs:
           # --mode auto (>=90m); /start wake uses --mode user (>=30m). While
           # exhausted, skip dispatch instead of spawning a run that preflight
           # would immediately discard.
-          if [ ! -f .github/scripts/run-budget.sh ]; then
-            echo "::warning::run-budget.sh missing; skipping dispatch (fail-closed)"
-            exit 0
-          fi
           dispatch_src="auto"
           budget_mode="auto"
           if [ "$wake" = "true" ]; then
             dispatch_src="user"
             budget_mode="user"
+          fi
+          # R3978: automatic starts must avoid CST 23:00-08:00 and 12:00-14:00
+          # (allowed CST 08:00-12:00 / 14:00-23:00). This gate runs before the
+          # budget check; missing/failed/malformed helper fails closed idle.
+          # /start wake is an explicit user start and bypasses only this gate.
+          if [ "$dispatch_src" = "auto" ]; then
+            if [ -f .github/scripts/start-window.sh ]; then
+              if window_out=$(bash .github/scripts/start-window.sh 2>&1); then
+                printf '%s\n' "$window_out"
+                wallow=$(printf '%s\n' "$window_out" | sed -n 's/^allowed=//p' | tail -1)
+                if [ "$wallow" = "false" ]; then
+                  wnext=$(printf '%s\n' "$window_out" | sed -n 's/^next_at_cst=//p' | tail -1)
+                  echo "::notice::outside automatic start window (CST 08:00-12:00 / 14:00-23:00); watchdog will retry later (next=${wnext:-unknown})"
+                  exit 0
+                elif [ "$wallow" != "true" ]; then
+                  echo "::warning::start-window check returned no valid decision; skipping automatic dispatch (fail-closed)"
+                  exit 0
+                fi
+              else
+                printf '%s\n' "$window_out" || true
+                echo "::warning::start-window check failed; skipping automatic dispatch (fail-closed)"
+                exit 0
+              fi
+            else
+              echo "::warning::start-window.sh missing; skipping automatic dispatch (fail-closed)"
+              exit 0
+            fi
+          else
+            echo "::notice::/start wake is an explicit user start; bypassing the automatic start-window gate (budget gate still applies)"
+          fi
+          if [ ! -f .github/scripts/run-budget.sh ]; then
+            echo "::warning::run-budget.sh missing; skipping dispatch (fail-closed)"
+            exit 0
           fi
           if ! budget_out=$(bash .github/scripts/run-budget.sh check --mode "$budget_mode" --repo "$repo" 2>&1); then
             printf '%s\n' "$budget_out" | grep -v '^ledger=' || true
