@@ -138,11 +138,7 @@ if [ ! -s "$SLOT_CANDIDATES" ]; then
 fi
 log "candidates=$(wc -l < "$SLOT_CANDIDATES") excluded=$(awk 'END{print NR}' "$USED_FILE") lane=$LANE port=$PORT"
 
-EXTRA_MODE="${EGRESS_EXTRA_PREFLIGHT_MODE:-path}"
-case "$EXTRA_MODE" in
-  path|zengate|curl) ;;
-  *) EXTRA_MODE=path ;;
-esac
+EXTRA_MODE="$(egress_extra_preflight_mode "${EGRESS_EXTRA_PREFLIGHT_MODE:-}")"
 ROTATE_RC=1
 (
   export EGRESS_STATE_DIR="$SLOT_DIR"

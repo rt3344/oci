@@ -153,12 +153,12 @@ select_lane() { # <lane> [rotate]
     # The budget bounds an unattended patrol: 9 candidates = 3 batches, so a
     # pool full of blocked exits cannot stall demand-driven provisioning for
     # minutes. Quota failures are recorded, so the next pass skips them.
-    preflight="${EGRESS_EXTRA_PREFLIGHT_MODE:-zengate}"
+    preflight="$(egress_extra_rotate_preflight_mode "${EGRESS_EXTRA_PREFLIGHT_MODE:-}")"
     max_tries="${EGRESS_EXTRA_ROTATE_MAX_TRIES:-9}"
   else
     # Initial provisioning stays zero-message: the operator has not opted in
     # to a real turn yet (R3789 contract).
-    preflight="${EGRESS_EXTRA_PREFLIGHT_MODE:-path}"
+    preflight="$(egress_extra_preflight_mode "${EGRESS_EXTRA_PREFLIGHT_MODE:-}")"
     max_tries="${EGRESS_SELECT_MAX:-0}"
   fi
   rm -f "$slot_dir/select-failed"

@@ -210,7 +210,10 @@ ck "R3789: canonical lane is never hidden by a quota block" \
 EX="$TD/sel-extra"
 mkdir -p "$EX"
 cp "$HERE/select-extra-egress.sh" "$EX/"
-: > "$EX/egress-lib.sh"
+cp "$HERE/egress-config-lib.sh" "$EX/egress-config-lib.sh"
+cat > "$EX/egress-lib.sh" <<'LIB'
+. "$(dirname "${BASH_SOURCE[0]}")/egress-config-lib.sh"
+LIB
 cat > "$EX/egress-rotate.sh" <<'ROT'
 #!/usr/bin/env bash
 set -uo pipefail
@@ -418,7 +421,10 @@ ck "R3968: select-extra filters both root and slot-local quota lists" \
 FX="$TD/sel-fail"
 mkdir -p "$FX/scripts" "$FX/egress/slots/2" "$FX/home/.config/opencode"
 cp "$HERE/select-extra-egress.sh" "$FX/scripts/"
-: > "$FX/scripts/egress-lib.sh"
+cp "$HERE/egress-config-lib.sh" "$FX/scripts/egress-config-lib.sh"
+cat > "$FX/scripts/egress-lib.sh" <<'LIB'
+. "$(dirname "${BASH_SOURCE[0]}")/egress-config-lib.sh"
+LIB
 cat > "$FX/scripts/egress-rotate.sh" <<'ROT'
 #!/usr/bin/env bash
 exit 2

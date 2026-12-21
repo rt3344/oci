@@ -48,19 +48,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STATE_DIR="${EGRESS_STATE_DIR:-${RUNNER_TEMP:-/tmp}/egress}"
 UP_FILE="$STATE_DIR/upstream"
 META="${EGRESS_QUOTA_PROBE_META:-$STATE_DIR/quota-probe.meta}"
-TMO="${EGRESS_QUOTA_PROBE_TIMEOUT:-15}"
-case "$TMO" in ''|*[!0-9]*) TMO=15 ;; esac
-# zengate rejects REQUEST_TIMEOUT_MS below 10000; clamp the per-probe timeout
-# so a small diagnostic value cannot prevent the probe server from starting.
-[ "$TMO" -lt 10 ] && TMO=10
-START_TMO="${EGRESS_QUOTA_PROBE_START_TIMEOUT:-30}"
+TMO="$(egress_quota_probe_timeout "${EGRESS_QUOTA_PROBE_TIMEOUT:-}")"
+START_TMO="$(egress_quota_probe_start_timeout "${EGRESS_QUOTA_PROBE_START_TIMEOUT:-}")"
 
 log() { echo "quota-end zengate probe: $*"; }
 meta() { printf '%s\n' "$1" >> "$META" 2>/dev/null || true; }
 
 : > "$META" 2>/dev/null || true
 
-if [ "${EGRESS_QUOTA_PROBE:-1}" = "0" ]; then
+if [ "$(egress_quota_probe_enabled "${EGRESS_QUOTA_PROBE:-}")" = "0" ]; then
   log "disabled by EGRESS_QUOTA_PROBE=0"
   exit 3
 fi

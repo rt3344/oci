@@ -104,9 +104,9 @@ FAIL_DEDUPE_SECONDS=20
 #   ③ never exceed STOP_DRAIN_MAX seconds (Telegram 429 can keep a queue busy
 #      for a long time; the next round must still start).
 # Set EGRESS_STOP_DRAIN_SECONDS=0 to disable the wait (tests / manual stops).
-STOP_DRAIN_MAX="${EGRESS_STOP_DRAIN_SECONDS:-60}"
-STOP_DRAIN_MIN="${EGRESS_STOP_DRAIN_MIN_SECONDS:-10}"
-STOP_DRAIN_POLL="${EGRESS_STOP_DRAIN_POLL_SECONDS:-2}"
+STOP_DRAIN_MAX="$(egress_stop_drain_max "${EGRESS_STOP_DRAIN_SECONDS:-}")"
+STOP_DRAIN_MIN="$(egress_stop_drain_min "${EGRESS_STOP_DRAIN_MIN_SECONDS:-}")"
+STOP_DRAIN_POLL="$(egress_stop_drain_poll "${EGRESS_STOP_DRAIN_POLL_SECONDS:-}")"
 # R3088 (operator report 2026-11-29 18:55-19:41 local): the host froze after
 # the 10:53 hot switch. The last DB write was 10:57:53 UTC and the workflow
 # waited until the operator cancelled at 11:40. `timeout` only guards the
@@ -155,10 +155,8 @@ healthy_turn_seen=0
 # the host retry (2-3s) lands on the same exit, so a real wall produces the
 # second one ~120s later (R3796 header/chunk timeout). EGRESS_WALL_SWITCH=0
 # disables the trigger without touching the rest of the watcher.
-WALL_WINDOW_SECONDS="${EGRESS_WALL_WINDOW_SECONDS:-600}"
-case "$WALL_WINDOW_SECONDS" in ''|*[!0-9]*) WALL_WINDOW_SECONDS=600 ;; esac
-WALL_SWITCH="${EGRESS_WALL_SWITCH:-1}"
-case "$WALL_SWITCH" in 0|1) ;; *) WALL_SWITCH=1 ;; esac
+WALL_WINDOW_SECONDS="$(egress_wall_window_seconds "${EGRESS_WALL_WINDOW_SECONDS:-}")"
+WALL_SWITCH="$(egress_wall_switch "${EGRESS_WALL_SWITCH:-}")"
 wall_last_at=0
 wall_last_up=""
 wall_seen_count=0
@@ -636,7 +634,7 @@ write_quota_fork_request() {
 # turn may still 429 (R2619); that is the operator's accepted trade-off.
 quota_probe_keeps_round() {
   local msg_at="$1" sid="${2:-}" meta rc
-  if [ "${EGRESS_QUOTA_PROBE:-1}" = "0" ]; then
+  if [ "$(egress_quota_probe_enabled "${EGRESS_QUOTA_PROBE:-}")" = "0" ]; then
     log "quota probe disabled (EGRESS_QUOTA_PROBE=0); stopping this round"
     return 1
   fi
@@ -1099,7 +1097,7 @@ handle_quota() {
 # round and blacklists the candidate, so the next run selects a fresh relay.
 # R3324: this is driven by its own timer, not by incoming log lines (see the
 # background loop below), so a silent host cannot hide a rotated egress.
-RECHECK_SECONDS="${EGRESS_WATCH_RECHECK_SECONDS:-300}"
+RECHECK_SECONDS="$(egress_watch_recheck_seconds "${EGRESS_WATCH_RECHECK_SECONDS:-}")"
 
 # R2884: a hot restart must not replay the previous attempt's quota lines.
 # The default keeps the historical from-start behavior; the hot supervisor sets

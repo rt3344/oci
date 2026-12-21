@@ -230,6 +230,8 @@ ck "剩余时间按当前时刻计算（不缓存、不重置）" $?
 
 (
   unset EGRESS_HOT_SWITCH_TIMEOUT RUN_OPENCODE_HOT_SWITCH_MARGIN
+  # shellcheck source=egress-config-lib.sh
+  . "$HERE/egress-config-lib.sh"
   eval "$(extract_gate)"
   [ "$HOT_SWITCH_GATE_MARGIN" -gt "$HOT_SWITCH_TIMEOUT" ] || exit 1
 )

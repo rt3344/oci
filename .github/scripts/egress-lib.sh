@@ -8,6 +8,13 @@
 # exit, and a relay can rotate the exit behind an unchanged entry, so the entry
 # key alone cannot express "this IP already failed".
 set -uo pipefail
+# R3997: egress selection/preflight/hot-switch defaults and normalization live
+# in one pure helper; resolve it next to this file so direct sourcing and copied
+# test fixtures use the same source.
+_egress_lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=egress-config-lib.sh
+. "$_egress_lib_dir/egress-config-lib.sh"
+unset _egress_lib_dir
 # R2956/R2974（D8）：桥的 relaySourceDir() 对 HOME 做 trim 且纯空白回退 /root；
 # 这里必须解析到同一个目录，否则（例如 HOME="   "）桥写 A、selector 读 B，
 # 菜单偏好静默失效。未设置时也会在 set -u 下崩在下面的路径展开。
@@ -31,7 +38,7 @@ EGRESS_BLACKLIST_ENABLED="${EGRESS_BLACKLIST_ENABLED:-1}"
 # a prefix, not the full /128. The default /24 is deliberately broad (it covers
 # 256 /32s); set EGRESS_BLACKLIST_IPV6_PREFIX=64 to ban only one subscriber
 # subnet. This only affects the exit key; candidate-entry keys stay exact.
-EGRESS_BLACKLIST_IPV6_PREFIX="${EGRESS_BLACKLIST_IPV6_PREFIX:-24}"
+EGRESS_BLACKLIST_IPV6_PREFIX="$(egress_ipv6_prefix "${EGRESS_BLACKLIST_IPV6_PREFIX:-}")"
 EGRESS_UPSTREAM_FILE="$EGRESS_STATE_DIR/upstream"
 EGRESS_EPOCH_FILE="$EGRESS_STATE_DIR/epoch"
 EGRESS_CANDIDATES_FILE="$EGRESS_STATE_DIR/candidates.tsv"
@@ -211,11 +218,10 @@ egress_sample_lines() {
 # R3173: the pool is filtered against the blacklist BEFORE sampling, so the
 # random 220 never spend slots on already-blacklisted relay entries.
 egress_append_relay_candidates() {
-  local raw="$1" out="$2" limit="${3:-${EGRESS_RELAY_SAMPLE_SIZE:-220}}"
-  local mode="${EGRESS_RELAY_SAMPLE_MODE:-full-random}"
-  local keys tmp
-  case "$limit" in ''|*[!0-9]*) limit=220 ;; esac
-  case "$mode" in head|full-random) ;; *) mode=full-random ;; esac
+  local raw="$1" out="$2" limit="${3:-${EGRESS_RELAY_SAMPLE_SIZE:-$DEFAULT_EGRESS_RELAY_SAMPLE_SIZE}}"
+  local mode keys tmp
+  limit="$(egress_relay_sample_size "$limit")"
+  mode="$(egress_relay_sample_mode "${EGRESS_RELAY_SAMPLE_MODE:-}")"
   keys=$(mktemp) || return 1
   tmp=$(mktemp) || { rm -f "$keys"; return 1; }
   egress_bl_active_keys "$keys"
@@ -263,7 +269,7 @@ egress_shuffle_lines() {
 egress_shuffle_candidates_file() {
   local file="$1" direct="" tmp
   [ -s "$file" ] || return 0
-  [ "${EGRESS_CANDIDATE_SHUFFLE:-1}" = "0" ] && return 0
+  [ "$(egress_candidate_shuffle_enabled "${EGRESS_CANDIDATE_SHUFFLE:-}")" = "1" ] || return 0
   direct=$(grep -m1 '^direct' "$file" 2>/dev/null || true)
   tmp="$file.shuffle.$$"
   {
@@ -429,7 +435,8 @@ egress_filter_blacklisted_relays() {
 # /24) so a provider that rotates the low bits of one allocation cannot keep
 # returning fresh-looking exits from the same banned range.
 egress_bl_egress_key() {
-  local ip="$1" prefix="${EGRESS_BLACKLIST_IPV6_PREFIX:-24}"
+  local ip="$1" prefix
+  prefix="$(egress_ipv6_prefix "${EGRESS_BLACKLIST_IPV6_PREFIX:-}")"
   [ -n "$ip" ] && [ "$ip" != "unknown" ] || return 1
   ip="${ip#[}"; ip="${ip%]}"; ip="${ip%%\%*}"
   case "$ip" in
@@ -437,8 +444,6 @@ egress_bl_egress_key() {
     *.*) printf '%s\n' "$ip"; return 0 ;;
     *) return 1 ;;
   esac
-  case "$prefix" in ''|*[!0-9]*) prefix=24 ;; esac
-  [ "$prefix" -ge 1 ] 2>/dev/null && [ "$prefix" -le 128 ] 2>/dev/null || prefix=24
   if command -v python3 >/dev/null 2>&1; then
     python3 -c '
 import ipaddress, sys
@@ -553,14 +558,10 @@ unstable_block_add() {
 # 优先检查这个」。热切换用 zengate 真实 200，而 zengate 探测代理只有一个
 # upstream/epoch，并发会串号——所以并发靠 3 个独立 slot（各自 PROBE_DIR+端口）。
 # 一批里第一个可用候选被选中，其余可用候选写进下一轮优先表；下一轮先检查它们。
-EGRESS_ROTATE_PARALLEL="${EGRESS_ROTATE_PARALLEL:-3}"
-case "$EGRESS_ROTATE_PARALLEL" in ''|*[!0-9]*) EGRESS_ROTATE_PARALLEL=3 ;; esac
-[ "$EGRESS_ROTATE_PARALLEL" -ge 1 ] 2>/dev/null || EGRESS_ROTATE_PARALLEL=1
-[ "$EGRESS_ROTATE_PARALLEL" -le 8 ] 2>/dev/null || EGRESS_ROTATE_PARALLEL=8
+EGRESS_ROTATE_PARALLEL="$(egress_rotate_parallel "${EGRESS_ROTATE_PARALLEL:-}")"
 
 ROTATE_PRIORITY_FILE="${ROTATE_PRIORITY_FILE:-$EGRESS_STATE_DIR/rotate-priority.txt}"
-EGRESS_ROTATE_PRIORITY_MAX="${EGRESS_ROTATE_PRIORITY_MAX:-20}"
-case "$EGRESS_ROTATE_PRIORITY_MAX" in ''|*[!0-9]*) EGRESS_ROTATE_PRIORITY_MAX=20 ;; esac
+EGRESS_ROTATE_PRIORITY_MAX="$(egress_rotate_priority_max "${EGRESS_ROTATE_PRIORITY_MAX:-}")"
 
 egress_priority_init() {
   mkdir -p "$EGRESS_STATE_DIR" 2>/dev/null || true

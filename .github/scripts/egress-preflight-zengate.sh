@@ -24,8 +24,7 @@ TMO="${3:-20}"
 # R3794: a free-limit body with a Retry-After at or below this many seconds is
 # a transient throttle, not the daily bucket. Live daily windows are ~10.5h
 # (36000-39000s); relay/edge short 429s carry 30s.
-SHORT_RA_MAX="${EGRESS_SHORT_RETRY_MAX:-300}"
-case "$SHORT_RA_MAX" in ''|*[!0-9]*) SHORT_RA_MAX=300 ;; esac
+SHORT_RA_MAX="$(egress_short_retry_max "${EGRESS_SHORT_RETRY_MAX:-}")"
 # R2511: probe the model the agent really uses, not a fixed big-pickle. The
 # free quota is per model; a mismatched probe can return 200 while the real
 # session immediately fails with provider.free-limit.

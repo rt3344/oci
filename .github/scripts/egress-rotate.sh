@@ -51,7 +51,7 @@ mkdir -p "$EGRESS_STATE_DIR"
 # R3968: a rotate probe must fail within the <=10s recovery budget. Live
 # zengate probes answer in 1-2s; the old 20s curl timeout let one dead relay
 # block an entire batch for 20s.
-PREFLIGHT_TMO="${EGRESS_PREFLIGHT_TIMEOUT:-8}"
+PREFLIGHT_TMO="$(egress_hot_switch_preflight_timeout "${EGRESS_PREFLIGHT_TIMEOUT:-}")"
 # R3076（运营者：「检查一下热切换出口有没有200检查（依赖zengate）」）：
 # 热切换必须验证候选出口能完成一次真实推理，而不是只验证隧道可达。path 预检
 # 对已耗尽额度的出口同样返回 200；2026-11-29 06:19–06:27 连续 5 次热切换都只
@@ -59,14 +59,10 @@ PREFLIGHT_TMO="${EGRESS_PREFLIGHT_TIMEOUT:-8}"
 # 的真实 200）。
 # 初始选出口仍可用 path（第一回合本身就是额度测试），两者不再共用同一个开关。
 # 诊断时可显式设 EGRESS_HOT_SWITCH_PREFLIGHT_MODE=path，但生产默认必须是 zengate。
-PROBE_ENGINE="${EGRESS_HOT_SWITCH_PREFLIGHT_MODE:-zengate}"
-case "$PROBE_ENGINE" in
-  path|zengate|curl) ;;
-  *)
-    echo "rotate: error: unknown EGRESS_HOT_SWITCH_PREFLIGHT_MODE=$PROBE_ENGINE; refusing to switch without a known probe" >&2
-    exit 64
-    ;;
-esac
+if ! PROBE_ENGINE="$(egress_hot_switch_preflight_mode "${EGRESS_HOT_SWITCH_PREFLIGHT_MODE:-}")"; then
+  echo "rotate: error: unknown EGRESS_HOT_SWITCH_PREFLIGHT_MODE=${EGRESS_HOT_SWITCH_PREFLIGHT_MODE:-}; refusing to switch without a known probe" >&2
+  exit 64
+fi
 if [ "$PROBE_ENGINE" = "zengate" ]; then
   # Match the selector's gateway timeout. The probe server's default is 20s,
   # which can cut off a slow but healthy provider answer and turn a usable exit
@@ -518,8 +514,7 @@ rotate_process_candidate() {
     if [ "$why" = "rate_limit" ]; then
       # R3794: a transient 429 proves the exit is alive; cool only this entry
       # down for the hint (bounded), never for the run-scoped quota block.
-      _short_max="${EGRESS_SHORT_RETRY_MAX:-300}"
-      case "$_short_max" in ''|*[!0-9]*) _short_max=300 ;; esac
+      _short_max="$(egress_short_retry_max "${EGRESS_SHORT_RETRY_MAX:-}")"
       fail_ttl=60
       if [ -n "$ra" ] && [ "$ra" -gt "$fail_ttl" ] 2>/dev/null \
          && [ "$ra" -le "$_short_max" ] 2>/dev/null; then

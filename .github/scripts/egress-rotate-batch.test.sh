@@ -18,6 +18,7 @@ trap testlib_cleanup EXIT
 mkdir -p "$TD/scripts" "$TD/home"
 
 # 真实 lib + rotate；mock 预检与探测服务。
+cp "$HERE/egress-config-lib.sh" "$TD/scripts/egress-config-lib.sh"
 cp "$HERE/egress-lib.sh" "$TD/scripts/egress-lib.sh"
 cp "$HERE/egress-rotate.sh" "$TD/scripts/egress-rotate.sh"
 # trace 不走网络：固定返回一个稳定出口。

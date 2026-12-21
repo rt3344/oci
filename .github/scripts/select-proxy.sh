@@ -74,7 +74,7 @@ egress_usage_seed_previous
 SELECT_BUDGET="${EGRESS_SELECT_BUDGET:-0}"
 SELECT_MAX="${EGRESS_SELECT_MAX:-0}"
 PARALLEL="${EGRESS_PARALLEL:-1}"
-PREFLIGHT_TMO="${EGRESS_PREFLIGHT_TIMEOUT:-20}"
+PREFLIGHT_TMO="$(egress_select_preflight_timeout "${EGRESS_PREFLIGHT_TIMEOUT:-}")"
 # A killed probe must not leave its curl/inference child running for the full
 # timeout after we already picked a winner; timeout forwards TERM to the child.
 PROBE_TIMEOUT=$((PREFLIGHT_TMO + 2))
@@ -84,11 +84,10 @@ START=$(egress_now)
 
 log() { echo "[egress-select] $*"; }
 
-PREFLIGHT_MODE="${EGRESS_PREFLIGHT_MODE:-path}"
-case "$PREFLIGHT_MODE" in
-  path|zengate|curl) ;;
-  *) log "warning: unknown EGRESS_PREFLIGHT_MODE=$PREFLIGHT_MODE; using path"; PREFLIGHT_MODE=path ;;
-esac
+PREFLIGHT_MODE="$(egress_preflight_mode "${EGRESS_PREFLIGHT_MODE:-}")"
+if [ -n "${EGRESS_PREFLIGHT_MODE:-}" ] && ! egress_preflight_mode_valid "${EGRESS_PREFLIGHT_MODE:-}"; then
+  log "warning: unknown EGRESS_PREFLIGHT_MODE=${EGRESS_PREFLIGHT_MODE:-}; using path"
+fi
 PROBE_ENGINE="$PREFLIGHT_MODE"
 if [ "$PREFLIGHT_MODE" = "path" ]; then
   log "preflight engine=path (zero inference messages; the first real turn is the quota test)"
@@ -137,8 +136,8 @@ if curl -fsSL --noproxy '*' --retry 3 --retry-delay 2 --max-time 90 \
   # full normalized pool instead of taking the curated head. The default is 220
   # entries (EGRESS_RELAY_SAMPLE_SIZE=0 keeps the whole pool); mode=head restores
   # the old head-first behavior for diagnosis. direct remains #1 (R2582).
-  relay_mode="${EGRESS_RELAY_SAMPLE_MODE:-full-random}"
-  relay_size="${EGRESS_RELAY_SAMPLE_SIZE:-220}"
+  relay_mode="$(egress_relay_sample_mode "${EGRESS_RELAY_SAMPLE_MODE:-}")"
+  relay_size="$(egress_relay_sample_size "${EGRESS_RELAY_SAMPLE_SIZE:-}")"
   relay_pool=$(egress_normalize_hostport "$EGRESS_STATE_DIR/relays.txt" | wc -l | tr -d ' ')
   egress_append_relay_candidates "$EGRESS_STATE_DIR/relays.txt" "$EGRESS_CANDIDATES_FILE"
   log "relay candidates: $(grep -c '^relay' "$EGRESS_CANDIDATES_FILE" || true) from $EGRESS_RELAY_URL (mode=$relay_mode, pool=$relay_pool, sample=$relay_size)"
@@ -201,7 +200,7 @@ SELECTED_KIND=""; SELECTED_TARGET=""; SELECTED_SOURCE=""; SELECTED_UP=""; SELECT
 # runner IP for 6h (which forces the run onto shared relays and is suspected in
 # the "200 then 429" cluster).
 DIRECT_SHORT_RETRY_DONE=0
-EGRESS_SHORT_RETRY_MAX="${EGRESS_SHORT_RETRY_MAX:-300}"
+EGRESS_SHORT_RETRY_MAX="$(egress_short_retry_max "${EGRESS_SHORT_RETRY_MAX:-}")"
 # Snapshot the shuffled list, then probe small batches in parallel. We still pick
 # the earliest candidate in that order that succeeds, so the shuffle decides
 # priority for this run.

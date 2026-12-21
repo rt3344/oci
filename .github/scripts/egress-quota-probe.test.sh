@@ -34,7 +34,10 @@ REC="$tmp/curl-args"
 export ZG_ARGS SERVER_ENV STOPPED REC
 
 cp "$PROBE" "$SCRIPTS/egress-quota-probe.sh"
-: > "$SCRIPTS/egress-lib.sh"          # the probe uses no lib function
+cp "$HERE/egress-config-lib.sh" "$SCRIPTS/egress-config-lib.sh"
+cat > "$SCRIPTS/egress-lib.sh" <<'LIB'
+. "$(dirname "${BASH_SOURCE[0]}")/egress-config-lib.sh"
+LIB
 : > "$tmp/bin/zengate"                # presence is all `command -v` needs
 printf '#!/usr/bin/env bash\nexit 0\n' > "$tmp/bin/python3"
 chmod +x "$tmp/bin/zengate" "$tmp/bin/python3"

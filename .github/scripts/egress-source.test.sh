@@ -11,7 +11,7 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 LIB="$HERE/egress-lib.sh"
 SEL="$HERE/select-proxy.sh"
 ROT="$HERE/egress-rotate.sh"
-WF="$ROOT/.github/workflows/iterate.yml"
+WF="$HERE/../workflows/iterate.yml"
 fail=0
 ck() { local msg="$1" rc="$2"; if [ "$rc" -eq 0 ]; then echo "PASS  $msg"; else echo "FAIL  $msg"; fail=1; fi; }
 
@@ -19,10 +19,15 @@ ck() { local msg="$1" rc="$2"; if [ "$rc" -eq 0 ]; then echo "PASS  $msg"; else 
 #    the parsed relays to the same candidate file the hot switch consumes.
 grep -qE 'EGRESS_RELAY_DEFAULT_URL=.*zip\.cm\.edu\.kg/all\.txt' "$LIB"
 ck "egress-lib: 默认候选入口指向 zip.cm.edu.kg/all.txt" $?
-grep -qF "EGRESS_RELAY_URL: \${{ vars.EGRESS_RELAY_URL || '' }}" "$WF"
+grep -qF "EGRESS_RELAY_URL: \${{ vars.EGRESS_RELAY_URL }}" "$WF"
 ck "workflow: 无仓库变量时留空，允许 TG 菜单偏好生效" $?
 grep -qE '^[[:space:]]*EGRESS_RELAY_URL:' "$WF"
 ck "workflow: EGRESS_RELAY_URL 可被仓库变量覆盖" $?
+if grep -Eq 'EGRESS_RELAY_URL:.*\|\|' "$WF"; then
+  ck "workflow: EGRESS_RELAY_URL 不携带硬编码回退" 1
+else
+  ck "workflow: EGRESS_RELAY_URL 不携带硬编码回退" 0
+fi
 grep -qF 'egress_relay_url_from_pref()' "$LIB"
 ck "egress-lib: 读取 /proxy source 偏好文件" $?
 grep -qF '"$EGRESS_RELAY_URL"' "$SEL"
@@ -33,11 +38,11 @@ grep -qF 'egress_append_relay_candidates "$EGRESS_STATE_DIR/relays.txt" "$EGRESS
 ck "select-proxy: 解析结果写入 candidates.tsv" $?
 grep -qF 'egress_shuffle_candidates_file "$EGRESS_CANDIDATES_FILE"' "$SEL"
 ck "select-proxy: 候选队列乱序已接入" $?
-grep -qF "EGRESS_CANDIDATE_SHUFFLE: \${{ vars.EGRESS_CANDIDATE_SHUFFLE || '1' }}" "$WF"
+grep -qF "EGRESS_CANDIDATE_SHUFFLE: \${{ vars.EGRESS_CANDIDATE_SHUFFLE }}" "$WF"
 ck "workflow: 候选队列乱序默认开启，可被仓库变量关闭" $?
-grep -qF "EGRESS_RELAY_SAMPLE_MODE: \${{ vars.EGRESS_RELAY_SAMPLE_MODE || 'full-random' }}" "$WF"
+grep -qF "EGRESS_RELAY_SAMPLE_MODE: \${{ vars.EGRESS_RELAY_SAMPLE_MODE }}" "$WF"
 ck "R3163: workflow 默认全池均匀抽样，可被仓库变量覆盖" $?
-grep -qF "EGRESS_RELAY_SAMPLE_SIZE: \${{ vars.EGRESS_RELAY_SAMPLE_SIZE || '220' }}" "$WF"
+grep -qF "EGRESS_RELAY_SAMPLE_SIZE: \${{ vars.EGRESS_RELAY_SAMPLE_SIZE }}" "$WF"
 ck "R3163: workflow 抽样数量默认 220，可被仓库变量覆盖" $?
 grep -qF 'done < <(egress_prioritize_candidates "$EGRESS_CANDIDATES_FILE"' "$ROT"
 ck "egress-rotate: 热切换消费同一份 candidates.tsv" $?
@@ -45,8 +50,9 @@ grep -qF 'egress-source.test.sh' "$WF"
 ck "workflow: 本门禁已接入 self-test" $?
 grep -qF 'egress-rotate-batch.test.sh' "$WF"
 ck "R3558: 并发轮换自测已接入 self-test" $?
-grep -qF 'EGRESS_ROTATE_PARALLEL="${EGRESS_ROTATE_PARALLEL:-3}"' "$LIB"
-ck "R3558: 热切换并发默认 3 且可覆盖" $?
+grep -qF 'EGRESS_ROTATE_PARALLEL="$(egress_rotate_parallel "${EGRESS_ROTATE_PARALLEL:-}")"' "$LIB" \
+  && grep -qF 'DEFAULT_EGRESS_ROTATE_PARALLEL=3' "$HERE/egress-config-lib.sh"
+ck "R3558/R3997: 热切换并发默认 3 且可覆盖（默认值单点在 egress-config-lib）" $?
 grep -qF 'egress_priority_write "$ROTATE_PRIORITY_FILE" "${usable_keys[@]}"' "$ROT"
 ck "R3558: 同批其余可用候选写入下一轮优先表" $?
 ac=$(grep -c 'egress_priority_drop "$ROTATE_PRIORITY_FILE" "$key"' "$ROT" || true)
@@ -64,9 +70,11 @@ grep -qF 'egress_write_state "$kind" "$up" "$egress" "$source" "$DIRECT_IP" "$PR
 ck "egress-rotate: 状态落盘写实际引擎 PROBE_ENGINE" $?
 # R3076（运营者：「检查一下热切换出口有没有200检查（依赖zengate）」）：
 # path 预检对已耗尽额度的出口也返回 200，热切换必须默认用 zengate 真实 200。
-grep -qF 'PROBE_ENGINE="${EGRESS_HOT_SWITCH_PREFLIGHT_MODE:-zengate}"' "$ROT"
+grep -qF 'PROBE_ENGINE="$(egress_hot_switch_preflight_mode "${EGRESS_HOT_SWITCH_PREFLIGHT_MODE:-}")"' "$ROT" \
+  && grep -qF 'DEFAULT_EGRESS_HOT_SWITCH_PREFLIGHT_MODE=zengate' "$HERE/egress-config-lib.sh"
 ck "egress-rotate: 热切换默认 zengate 真实 200（不再默认 path）" $?
-grep -qF 'EGRESS_HOT_SWITCH_PREFLIGHT_MODE: ${{ vars.EGRESS_HOT_SWITCH_PREFLIGHT_MODE || '\''zengate'\'' }}' "$WF"
+grep -qF 'EGRESS_HOT_SWITCH_PREFLIGHT_MODE: ${{ vars.EGRESS_HOT_SWITCH_PREFLIGHT_MODE }}' "$WF" \
+  && ! grep -Eq 'EGRESS_HOT_SWITCH_PREFLIGHT_MODE:.*\|\|' "$WF"
 ck "workflow: 热切换预检模式默认 zengate 可被仓库变量覆盖" $?
 grep -qF 'refusing to hot-switch without a real 200 check' "$ROT"
 ck "egress-rotate: zengate 不可用时 fail closed，不回落 path" $?
@@ -176,9 +184,11 @@ grep -qF 'egress_bl_has_egress "$stable_egress"' "$SEL"
 ck "R3154: 初始选择按观测出口检查黑名单" $?
 grep -qF 'egress_bl_has_egress "$stable_egress"' "$ROT"
 ck "R3154: 热切换按观测出口检查黑名单" $?
-grep -qF 'EGRESS_BLACKLIST_IPV6_PREFIX:-24' "$LIB"
+grep -qF 'EGRESS_BLACKLIST_IPV6_PREFIX="$(egress_ipv6_prefix "${EGRESS_BLACKLIST_IPV6_PREFIX:-}")"' "$LIB" \
+  && grep -qF 'DEFAULT_EGRESS_BLACKLIST_IPV6_PREFIX=24' "$HERE/egress-config-lib.sh"
 ck "R3154: IPv6 出口黑名单默认 /24" $?
-grep -qF "EGRESS_BLACKLIST_IPV6_PREFIX: \${{ vars.EGRESS_BLACKLIST_IPV6_PREFIX || '24' }}" "$WF"
+grep -qF 'EGRESS_BLACKLIST_IPV6_PREFIX: ${{ vars.EGRESS_BLACKLIST_IPV6_PREFIX }}' "$WF" \
+  && ! grep -Eq 'EGRESS_BLACKLIST_IPV6_PREFIX:.*\|\|' "$WF"
 ck "R3154: 仓库变量可覆盖 IPv6 黑名单前缀" $?
 
 TD_BL="$TD/blacklist"

@@ -24,6 +24,10 @@
 #   ok | quota | rate_limit | transport | http_<code>
 set -uo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=egress-config-lib.sh
+. "$SCRIPT_DIR/egress-config-lib.sh"
+
 TMO="${1:-8}"
 URL="${EGRESS_GATEWAY_URL:-https://opencode.ai/inference/v1/chat/completions}"
 META="${EGRESS_GATEWAY_META:-}"
@@ -89,8 +93,7 @@ grep -qiE 'FreeUsageLimit|free usage limit|provider\.free-limit' "$BODY" 2>/dev/
 # A 429 is only a quota signal when the body proves FreeUsageLimitError AND the
 # reset window is long; a bare 429, or a free-limit body with a short
 # Retry-After, is a transient/relay rate limit (R3794).
-SHORT_RA_MAX="${EGRESS_SHORT_RETRY_MAX:-300}"
-case "$SHORT_RA_MAX" in ''|*[!0-9]*) SHORT_RA_MAX=300 ;; esac
+SHORT_RA_MAX="$(egress_short_retry_max "${EGRESS_SHORT_RETRY_MAX:-}")"
 reason=ok
 case "$code" in
   400|422) reason=ok ;;

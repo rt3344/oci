@@ -99,6 +99,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=watchdog-config-lib.sh
 . "$SCRIPT_DIR/watchdog-config-lib.sh"
 NO_OUTPUT_STOP_SECONDS="$(watchdog_no_output_stop_seconds "${NO_OUTPUT_STOP_SECONDS:-}")"
+# R3997: single-source egress selection/preflight/hot-switch defaults.
+# shellcheck source=egress-config-lib.sh
+. "$SCRIPT_DIR/egress-config-lib.sh"
 # R3330：运营者要求默认工作区统一放到 targets 根（不再区分桥自修/多项目）。
 # 新会话、恢复会话、rollover/CI 恢复创建的新会话都跟随宿主的 location。
 # 只把目录作为 opencode 的位置参数传入，**不要 cd**：本脚本大量依赖
@@ -751,10 +754,7 @@ remaining_seconds() {
 # wall); the bridge writes the manual request.
 HOT_SWITCH_ENV_RAW="${EGRESS_HOT_SWITCH_RAW:-${EGRESS_HOT_SWITCH:-}}"
 export EGRESS_HOT_SWITCH_RAW="$HOT_SWITCH_ENV_RAW"
-HOT_SWITCH_ENV_ON=0
-case "$HOT_SWITCH_ENV_RAW" in
-  1|true|TRUE|yes|YES|on|ON) HOT_SWITCH_ENV_ON=1 ;;
-esac
+HOT_SWITCH_ENV_ON="$(egress_hot_switch_env_on "$HOT_SWITCH_ENV_RAW")"
 HOT_SWITCH_PREF="$HOME/.config/opencode/egress-hot-switch.json"
 # A present preference file is authoritative even when it says "off": the menu
 # must be able to override EGRESS_HOT_SWITCH=1. Missing/corrupt = no preference.
@@ -801,10 +801,8 @@ hot_switch_source() {
 HOT_SWITCH_MODE=0
 if hot_switch_enabled; then HOT_SWITCH_MODE=1; fi
 export EGRESS_HOT_SWITCH="$HOT_SWITCH_MODE"
-HOT_SWITCH_MAX="${EGRESS_HOT_SWITCH_MAX:-3}"
-case "$HOT_SWITCH_MAX" in ''|*[!0-9]*) HOT_SWITCH_MAX=3 ;; esac
-HOT_SWITCH_TIMEOUT="${EGRESS_HOT_SWITCH_TIMEOUT:-180}"
-case "$HOT_SWITCH_TIMEOUT" in ''|*[!0-9]*) HOT_SWITCH_TIMEOUT=180 ;; esac
+HOT_SWITCH_MAX="$(egress_hot_switch_max "${EGRESS_HOT_SWITCH_MAX:-}")"
+HOT_SWITCH_TIMEOUT="$(egress_hot_switch_timeout "${EGRESS_HOT_SWITCH_TIMEOUT:-}")"
 # R2940：轮换本身 + 新 attempt 启动都要留在绝对截止时间内。闸值至少比轮换超时多 60s。
 HOT_SWITCH_GATE_MARGIN="${RUN_OPENCODE_HOT_SWITCH_MARGIN:-240}"
 case "$HOT_SWITCH_GATE_MARGIN" in ''|*[!0-9]*) HOT_SWITCH_GATE_MARGIN=240 ;; esac
@@ -1668,7 +1666,7 @@ fi
 # R2629 (operator: "如果探测为200就不停止本轮"): egress-watch.sh runs
 # this probe BEFORE stopping and keeps the round on 200. Skip this
 # post-stop fallback when the live probe already wrote its meta.
-if [ "${EGRESS_QUOTA_PROBE:-1}" != "0" ] \
+if [ "$(egress_quota_probe_enabled "${EGRESS_QUOTA_PROBE:-}")" = "1" ] \
    && ! grep -qx 'probe_target=current' "$EGRESS_DIR/quota-probe.meta" 2>/dev/null \
    && [ "$ROUND_END_EXTRA_EXIT" != "true" ] \
    && printf '%s' "${STOP_REASON:-}" | grep -qiE 'quota 429|FreeUsageLimit|provider\.free-limit'; then

@@ -593,6 +593,12 @@ jobs:
         # values fall back) and iterate.yml only passes repo variables.
         run: timeout 300 bash .github/scripts/watchdog-config.test.sh
 
+      - name: Self-test egress configuration
+        # R3997: egress selection/preflight/hot-switch defaults and
+        # normalization live in egress-config-lib.sh; iterate.yml only passes
+        # repo variables (no fallback literals).
+        run: timeout 300 bash .github/scripts/egress-config.test.sh
+
       - name: Self-test gradual-recovery run budget
         # R3952: 10s->1s recovery, automatic starts need >=90m and user starts
         # need >=30m with no reset bypass, and only actual OpenCode runtime is
@@ -917,27 +923,28 @@ jobs:
           # the relay tail is shuffled per run; direct stays candidate #1 (R2582).
           # The repo variable can override the URL for rollback. Keep this EMPTY
           # when no variable is set: the default lives in egress-lib.sh so a TG
-          # menu preference (/proxy source) can win over it.
-          EGRESS_RELAY_URL: ${{ vars.EGRESS_RELAY_URL || '' }}
+          # menu preference (/proxy source) can win over it. R3997: only pass
+          # the repository variable through; defaults live in egress-config-lib.sh.
+          EGRESS_RELAY_URL: ${{ vars.EGRESS_RELAY_URL }}
           EGRESS_BLACKLIST_ENABLED: "1"
           # R3154 (operator: "ipv6的黑名单要使用/24？"): exit-scoped blacklist
           # keys IPv6 by /24. That is deliberately wide; set the repo variable
           # to 64 to ban only one subscriber subnet. The library default is 24,
           # but pass it explicitly so both the selector and hot switch agree.
-          EGRESS_BLACKLIST_IPV6_PREFIX: ${{ vars.EGRESS_BLACKLIST_IPV6_PREFIX || '24' }}
+          EGRESS_BLACKLIST_IPV6_PREFIX: ${{ vars.EGRESS_BLACKLIST_IPV6_PREFIX }}
           EGRESS_SELECT_MAX: "0"
           EGRESS_SELECT_BUDGET: "0"
           # R3149: shuffle the relay tail of candidates.tsv so every run probes
           # a different order; direct stays #1 (R2582). Set the repo variable
           # EGRESS_CANDIDATE_SHUFFLE=0 to restore source order for diagnosis.
-          EGRESS_CANDIDATE_SHUFFLE: ${{ vars.EGRESS_CANDIDATE_SHUFFLE || '1' }}
+          EGRESS_CANDIDATE_SHUFFLE: ${{ vars.EGRESS_CANDIDATE_SHUFFLE }}
           # R3163 (operator: "全池均匀随机"): draw the relay sample uniformly
           # from the full normalized pool instead of the curated head. The
           # default sample is 220 entries; 0 keeps the whole pool. Set
           # EGRESS_RELAY_SAMPLE_MODE=head to restore head-first diagnosis.
-          EGRESS_RELAY_SAMPLE_MODE: ${{ vars.EGRESS_RELAY_SAMPLE_MODE || 'full-random' }}
-          EGRESS_RELAY_SAMPLE_SIZE: ${{ vars.EGRESS_RELAY_SAMPLE_SIZE || '220' }}
-          EGRESS_PREFLIGHT_TIMEOUT: "20"
+          EGRESS_RELAY_SAMPLE_MODE: ${{ vars.EGRESS_RELAY_SAMPLE_MODE }}
+          EGRESS_RELAY_SAMPLE_SIZE: ${{ vars.EGRESS_RELAY_SAMPLE_SIZE }}
+          EGRESS_PREFLIGHT_TIMEOUT: ${{ vars.EGRESS_PREFLIGHT_TIMEOUT }}
           # R2619 (operator: "预检 200 后真实回合 429"; "4k token 边界不可能"):
           # default is a zero-message path preflight. The free tier meters
           # MESSAGES, not tokens; a zengate probe is itself a real request and
@@ -945,7 +952,7 @@ jobs:
           # is the mechanical cause of "probe 200, real turn 429". Set the repo
           # variable EGRESS_PREFLIGHT_MODE=zengate to restore the real-OpenCode
           # probe (one free message per candidate); curl is diagnostic only.
-          EGRESS_PREFLIGHT_MODE: ${{ vars.EGRESS_PREFLIGHT_MODE || 'path' }}
+          EGRESS_PREFLIGHT_MODE: ${{ vars.EGRESS_PREFLIGHT_MODE }}
           # R2617: do not cap fallback exits. 0 = unlimited; -1 disables relay
           # fallback. R2619: EGRESS_BIG_PROBE is ignored outside zengate mode.
           EGRESS_RELAY_FALLBACK_MAX: "0"
@@ -1004,16 +1011,17 @@ jobs:
           EGRESS_BLACKLIST_ENABLED: "1"
           # R3154: same exit-scoped IPv6 prefix as the selection step, so a
           # hot switch does not bypass an exit the selector would have refused.
-          EGRESS_BLACKLIST_IPV6_PREFIX: ${{ vars.EGRESS_BLACKLIST_IPV6_PREFIX || '24' }}
-          EGRESS_PREFLIGHT_TIMEOUT: "20"
+          EGRESS_BLACKLIST_IPV6_PREFIX: ${{ vars.EGRESS_BLACKLIST_IPV6_PREFIX }}
+          EGRESS_PREFLIGHT_TIMEOUT: ${{ vars.EGRESS_PREFLIGHT_TIMEOUT }}
           # R2884/R3076: initial selection may use the zero-message path probe
           # (the first real turn is the quota test), but a hot switch must prove
           # the new exit can serve an inference turn. The path probe returns 200
           # for an exhausted exit; 2026-11-29 rotated through 5 such relays.
           # zengate performs a nonce-verified real completion and fails closed
-          # if the probe server cannot start.
-          EGRESS_PREFLIGHT_MODE: ${{ vars.EGRESS_PREFLIGHT_MODE || 'path' }}
-          EGRESS_HOT_SWITCH_PREFLIGHT_MODE: ${{ vars.EGRESS_HOT_SWITCH_PREFLIGHT_MODE || 'zengate' }}
+          # if the probe server cannot start. R3997: workflow only passes the
+          # repo variables; defaults/normalization live in egress-config-lib.sh.
+          EGRESS_PREFLIGHT_MODE: ${{ vars.EGRESS_PREFLIGHT_MODE }}
+          EGRESS_HOT_SWITCH_PREFLIGHT_MODE: ${{ vars.EGRESS_HOT_SWITCH_PREFLIGHT_MODE }}
           # Option C: one-shot resume after a CI restart, independent of the
           # auto-continue loop. Default on; set repository variable
           # CI_RESUME_ONCE=0 to disable. RESUME_ONCE_FORCE=1 lets it run even
@@ -1027,16 +1035,16 @@ jobs:
           # R2628: after a verified quota 429 ends the round, re-probe the
           # CURRENT egress (a fresh alternate always has quota and says
           # nothing). Diagnostic only; set the repo variable to 0 to skip.
-          EGRESS_QUOTA_PROBE: ${{ vars.EGRESS_QUOTA_PROBE || '1' }}
+          EGRESS_QUOTA_PROBE: ${{ vars.EGRESS_QUOTA_PROBE }}
           # R2884 (operator: "增加一个模式让换出口代替ci重启"): opt-in hot
           # egress switch. 1 = on a verified quota 429 (or /proxy next) rotate
           # the local proxy upstream and restart only the OpenCode process in
           # this same CI job; the workspace/session DB and proxy stay alive.
           # 0 = the existing end-round + relay selection. A failed rotation or
           # EGRESS_HOT_SWITCH_MAX (default 3) falls back to the relay path.
-          EGRESS_HOT_SWITCH: ${{ vars.EGRESS_HOT_SWITCH || '0' }}
-          EGRESS_HOT_SWITCH_MAX: ${{ vars.EGRESS_HOT_SWITCH_MAX || '3' }}
-          EGRESS_HOT_SWITCH_TIMEOUT: ${{ vars.EGRESS_HOT_SWITCH_TIMEOUT || '180' }}
+          EGRESS_HOT_SWITCH: ${{ vars.EGRESS_HOT_SWITCH }}
+          EGRESS_HOT_SWITCH_MAX: ${{ vars.EGRESS_HOT_SWITCH_MAX }}
+          EGRESS_HOT_SWITCH_TIMEOUT: ${{ vars.EGRESS_HOT_SWITCH_TIMEOUT }}
           # R2634: when the 429 re-probe returns 200, the watcher writes a fork
           # request. The bot bridge owning that session forks it, remaps the
           # bot's ID to the new session, and sends one notice. Full history is
