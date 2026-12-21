@@ -779,7 +779,7 @@ checks.append(('R3975: stop card receives full round-end inputs and prestart hol
                and 'echo "budget_prestart_hold=true" >> "$GITHUB_OUTPUT"' in fg
                and fg.count('budget_prestart_hold=true') == 1))
 checks.append(('R3975: budget stop card keeps budget 原因/title and appends 本轮结束原因',
-               'if [ "$budget_limit" = "true" ] && [ -n "$stop_round_reason" ]; then' in stop_step
+               'if { [ "$budget_limit" = "true" ] || [ "$window_limit" = "true" ]; } && [ -n "$stop_round_reason" ]; then' in stop_step
                and '原因：%s\\n本轮结束原因：%s\\nrun %s' in stop_step
                and 'text=$(printf \'%s\\n原因：%s\\nrun %s\' "$title" "$reason" "${GITHUB_RUN_ID:-?}")' in stop_step
                and 'stop_round_reason=""' in stop_step
@@ -790,8 +790,53 @@ checks.append(('R3975: budget card only when gate suppresses an allowed relay (r
                'if [ "$budget_exhausted" = "true" ] && [ "$allow" = "true" ]; then' in gate
                and 'budget_limit=true' in gate and 'allow=false' in gate
                and 'if [ "$budget_limit" = "true" ]; then' in stop_step
-               and stop_step.index('if [ "$budget_limit" = "true" ] && [ -n "$stop_round_reason" ]; then')
+               and stop_step.index('if { [ "$budget_limit" = "true" ] || [ "$window_limit" = "true" ]; } && [ -n "$stop_round_reason" ]; then')
                    > stop_step.index('stop_round_reason=""')))
+
+# R3978: automatic starts respect the CST start window (23-8 and 12-2
+# blocked); window holds are separate from budget exhaustion and real pauses.
+checks.append(('R3978: reserve gates mode=auto on start-window before reserving budget',
+               'if [ "$mode" = "auto" ]; then' in res
+               and 'start-window.sh' in res
+               and res.index('start-window.sh') < res.index('run-budget.sh" reserve')
+               and '--now "$now" --mode "$mode"' in res
+               and 'window_blocked=$win_blocked' in res
+               and 'window_next_at=$win_next' in res
+               and 'window_error=$win_error' in res))
+checks.append(('R3978: failure_guard window inputs stay separate from budget_exhausted',
+               all(k in fg for k in ('R2651_WINDOW_BLOCKED', 'R2651_WINDOW_NEXT_AT',
+                                     'R2651_WINDOW_ERROR', 'window_prestart_hold=true'))
+               and 'window_limit=true' in fg
+               and 'window_resume_at=' in fg
+               and fg.index('if [ "$window_in" = "true" ]; then') <
+                   fg.index('if [ "$budget_in" = "false" ]; then')))
+checks.append(('R3978: window gate precedes budget gate in emit_allow_relay',
+               'apply_start_window_gate\n            apply_budget_gate' in fg
+               and 'if [ "$window_limit" = "true" ]; then' in fg
+               and 'if [ "$budget_limit" = "true" ]; then' in fg))
+checks.append(('R3978: relay re-checks window after sleep and exits 0 on hold',
+               'sleep "$relay_delay"' in relay
+               and relay.index('sleep "$relay_delay"') < relay.index('start-window.sh')
+               and 'echo "relayed=false" >> "$GITHUB_OUTPUT"' in relay
+               and 'echo "window_limit=true" >> "$GITHUB_OUTPUT"' in relay
+               and 'if [ "$window_blocked" = "true" ]; then' in relay))
+checks.append(('R3978: stop card separates window hold from budget and merges relay flag',
+               'R2651_RELAY_WINDOW_LIMIT: ${{ steps.relay.outputs.window_limit }}' in stop_step
+               and 'if [ "$window_limit" != "true" ] && [ "$relay_window_limit" = "true" ]; then' in stop_step
+               and '⏳ 等待允许启动时段' in stop_step
+               and '⚠ 启动时段状态不可用' in stop_step
+               and '不在允许自动启动时段（CST 08:00-12:00 / 14:00-23:00）' in stop_step
+               and 'RER_WINDOW_PRESTART_HOLD="$window_prestart_hold"' in stop_step
+               and 'RER_WINDOW_ERROR="$window_error"' in stop_step))
+checks.append(('R3978: preflight gates automatic non-smoke runs on start-window before stale guard',
+               'if [ "${SMOKE:-false}" != "true" ] && [ "${CI_RUN_BUDGET_START_MODE:-auto}" = "auto" ]; then' in pre
+               and 'start-window.sh' in pre
+               and pre.index('start-window.sh') < pre.index('stale-run-guard.sh')
+               and 'elif [ "$window_blocked" = "true" ]; then' in pre))
+checks.append(('R3978: watchdog automatic dispatch checks start-window first, /start wake bypasses it',
+               'if [ "$dispatch_src" = "auto" ]; then' in wd
+               and wd.index('start-window.sh') < wd.index('run-budget.sh check --mode "$budget_mode"')
+               and 'bypassing the automatic start-window gate (budget gate still applies)' in wd))
 
 for name, cond in checks:
     print(('PASS' if cond else 'FAIL') + '  ' + name)

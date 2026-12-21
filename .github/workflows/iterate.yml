@@ -167,6 +167,34 @@ jobs:
           # normal wait (watchdog checks again every 10 min) and must not pause
           # the loop. Automatic starts need >=90m; user starts need >=30m.
           # Smoke bypasses the limit.
+          # R3978: automatic starts must also fall inside the operator's CST
+          # windows (08:00-12:00 / 14:00-23:00). User starts (manual dispatch or
+          # Telegram /start wake) bypass this gate; smoke bypasses it too.
+          # Missing/failed/malformed helper fails closed.
+          window_blocked=false
+          if [ "${SMOKE:-false}" != "true" ] && [ "${CI_RUN_BUDGET_START_MODE:-auto}" = "auto" ]; then
+            if [ -f .github/scripts/start-window.sh ]; then
+              if window_out=$(bash .github/scripts/start-window.sh 2>&1); then
+                printf '%s\n' "$window_out"
+                wallow=$(printf '%s\n' "$window_out" | sed -n 's/^allowed=//p' | tail -1)
+                if [ "$wallow" = "false" ]; then
+                  window_blocked=true
+                  wnext=$(printf '%s\n' "$window_out" | sed -n 's/^next_at_cst=//p' | tail -1)
+                  echo "::notice::outside automatic start window (CST 08:00-12:00 / 14:00-23:00); skipping this run (next=${wnext:-unknown})"
+                elif [ "$wallow" != "true" ]; then
+                  window_blocked=true
+                  echo "::warning::start-window check returned no valid decision; skipping this run (fail-closed)"
+                fi
+              else
+                printf '%s\n' "$window_out" || true
+                echo "::warning::start-window check failed; skipping this run (fail-closed)"
+                window_blocked=true
+              fi
+            else
+              echo "::warning::start-window.sh unavailable; skipping this run (fail-closed)"
+              window_blocked=true
+            fi
+          fi
           budget_blocked=false
           if [ "${SMOKE:-false}" != "true" ]; then
             if [ -f .github/scripts/run-budget.sh ]; then
@@ -189,6 +217,8 @@ jobs:
             fi
           fi
           if [ "$budget_blocked" = "true" ]; then
+            verdict="run=false"
+          elif [ "$window_blocked" = "true" ]; then
             verdict="run=false"
           elif [ -f .github/scripts/stale-run-guard.sh ]; then
             bash .github/scripts/stale-run-guard.sh || true
@@ -561,6 +591,11 @@ jobs:
         # wiring that holds relay without pausing the loop.
         run: timeout 300 bash .github/scripts/run-budget.test.sh
 
+      - name: Self-test automatic start window
+        # R3978: CST 23:00-08:00 / 12:00-14:00 block, boundary matrix and
+        # automatic-only wiring (manual UI + /start wake bypass).
+        run: timeout 300 bash .github/scripts/start-window.test.sh
+
       - name: Self-test Telegram /start wake
         # R3945: the watchdog's read-only getUpdates peek must only wake CI for
         # /start from an allowed primary-Bot chat, and must fail closed on
@@ -699,26 +734,63 @@ jobs:
           now=$(date +%s)
           mode="${CI_RUN_BUDGET_START_MODE:-auto}"
           token="${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-1}-${now}"
-          out=$(bash "$GITHUB_WORKSPACE/.github/scripts/run-budget.sh" reserve \
-            --repo "$repo" --token "$token" --now "$now" --mode "$mode" 2>&1)
-          rc=$?
-          printf '%s\n' "$out" | grep -v '^ledger=' || true
-          field() { printf '%s\n' "$out" | sed -n "s/^$1=//p" | tail -1; }
-          avail=""; btoken=""; bstart=""; ballow=""; boffset=""; bnext=""; berror="false"
-          if [ "$rc" = "0" ]; then
-            avail=$(field available)
-            btoken=$(field token)
-            bstart=$(field start)
-            ballow=$(field allowance)
-            boffset=$(field deadline_offset)
-            bnext=$(field next_at)
-          else
-            avail="false"
-            berror="true"
+          field() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | tail -1; }
+          # R3978: automatic starts are gated by the CST start window before
+          # any budget reservation. A window hold never reserves budget and is
+          # emitted separately so failure_guard does not misreport budget.
+          win_blocked=false
+          win_next=""
+          win_error="false"
+          if [ "$mode" = "auto" ]; then
+            if [ -f "$GITHUB_WORKSPACE/.github/scripts/start-window.sh" ]; then
+              wout=$(bash "$GITHUB_WORKSPACE/.github/scripts/start-window.sh" --now "$now" 2>&1)
+              wrc=$?
+              printf '%s\n' "$wout"
+              if [ "$wrc" = "0" ]; then
+                wallow=$(field "$wout" allowed)
+                if [ "$wallow" = "false" ]; then
+                  win_blocked=true
+                  win_next=$(field "$wout" next_at)
+                  echo "::notice::automatic start window closed (CST 08:00-12:00 / 14:00-23:00); not reserving budget (next_at=${win_next:-unknown})"
+                elif [ "$wallow" != "true" ]; then
+                  win_blocked=true
+                  win_error="true"
+                  echo "::warning::start-window check returned no valid decision; not reserving budget (fail-closed)"
+                fi
+              else
+                win_blocked=true
+                win_error="true"
+                echo "::warning::start-window check failed; not reserving budget (fail-closed)"
+              fi
+            else
+              win_blocked=true
+              win_error="true"
+              echo "::warning::start-window.sh unavailable; not reserving budget (fail-closed)"
+            fi
           fi
-          if [ "$avail" != "true" ]; then
+          avail=""; btoken=""; bstart=""; ballow=""; boffset=""; bnext=""; berror="false"
+          if [ "$win_blocked" = "true" ]; then
             avail="false"
-            echo "::notice::run budget not available for this round (mode=$mode)${bnext:+ (next_at=$bnext)}"
+          else
+            out=$(bash "$GITHUB_WORKSPACE/.github/scripts/run-budget.sh" reserve \
+              --repo "$repo" --token "$token" --now "$now" --mode "$mode" 2>&1)
+            rc=$?
+            printf '%s\n' "$out" | grep -v '^ledger=' || true
+            if [ "$rc" = "0" ]; then
+              avail=$(field "$out" available)
+              btoken=$(field "$out" token)
+              bstart=$(field "$out" start)
+              ballow=$(field "$out" allowance)
+              boffset=$(field "$out" deadline_offset)
+              bnext=$(field "$out" next_at)
+            else
+              avail="false"
+              berror="true"
+            fi
+            if [ "$avail" != "true" ]; then
+              avail="false"
+              echo "::notice::run budget not available for this round (mode=$mode)${bnext:+ (next_at=$bnext)}"
+            fi
           fi
           {
             echo "available=$avail"
@@ -728,8 +800,11 @@ jobs:
             echo "deadline_offset=$boffset"
             echo "next_at=$bnext"
             echo "error=$berror"
+            echo "window_blocked=$win_blocked"
+            echo "window_next_at=$win_next"
+            echo "window_error=$win_error"
           } >> "$GITHUB_OUTPUT"
-          echo "reserved budget: mode=$mode available=$avail allowance=${ballow:-0}s start=${bstart:-?} deadline_offset=${boffset:-?} next_at=${bnext:-?} error=$berror"
+          echo "reserved budget: mode=$mode available=$avail allowance=${ballow:-0}s start=${bstart:-?} deadline_offset=${boffset:-?} next_at=${bnext:-?} error=$berror window_blocked=$win_blocked window_next_at=${win_next:-?} window_error=$win_error"
 
       - name: Mark previous round card as relayed
         # R2861（运营者：「ci结束时发ci结束提示，重启后改为
@@ -1020,6 +1095,9 @@ jobs:
           R2651_BUDGET_TOKEN: ${{ steps.run_budget.outputs.token }}
           R2651_BUDGET_NEXT_AT: ${{ steps.run_budget.outputs.next_at }}
           R2651_BUDGET_ERROR: ${{ steps.run_budget.outputs.error }}
+          R2651_WINDOW_BLOCKED: ${{ steps.run_budget.outputs.window_blocked }}
+          R2651_WINDOW_NEXT_AT: ${{ steps.run_budget.outputs.window_next_at }}
+          R2651_WINDOW_ERROR: ${{ steps.run_budget.outputs.window_error }}
           R2651_RECOVERY: ${{ github.event.inputs.recovery }}
           R2651_RECOVERY_AUTO: ${{ vars.CI_RECOVERY_AUTO || '1' }}
           SPLIT_SIZE: ${{ inputs.split_size }}
@@ -1045,7 +1123,12 @@ jobs:
           budget_exhausted=false
           budget_next_at="${R2651_BUDGET_NEXT_AT:-}"
           budget_error=false
-          if [ "$budget_in" = "false" ]; then
+          window_in="${R2651_WINDOW_BLOCKED:-}"
+          window_next_in="${R2651_WINDOW_NEXT_AT:-}"
+          window_error_in="${R2651_WINDOW_ERROR:-}"
+          if [ "$window_in" = "true" ]; then
+            echo "::notice::automatic start window unavailable before start (error=${window_error_in:-false} next_at=${window_next_in:-unknown}); holding this round"
+          elif [ "$budget_in" = "false" ]; then
             budget_exhausted=true
             if [ "${R2651_BUDGET_ERROR:-}" = "true" ]; then budget_error=true; fi
             echo "::notice::run budget unavailable before start (error=$budget_error next_at=${budget_next_at:-unknown}); holding this round"
@@ -1197,6 +1280,60 @@ jobs:
           budget_limit=false
           budget_resume_at=""
           budget_error_flag=false
+          window_limit=false
+          window_resume_at=""
+          window_error_flag=false
+          window_prestart_hold=false
+          # R3978: live start-window check before automatic relay/recovery.
+          # Missing/failed/malformed helper fails closed (holds the relay).
+          check_start_window_now() {
+            local now wout wrc wallow wnext
+            now=$(date +%s)
+            live_window_blocked=true
+            live_window_next_at=""
+            live_window_error=false
+            if [ ! -f "$GITHUB_WORKSPACE/.github/scripts/start-window.sh" ]; then
+              live_window_error=true
+              echo "::warning::start-window.sh unavailable; holding automatic relay (fail-closed)"
+              return 0
+            fi
+            wout=$(bash "$GITHUB_WORKSPACE/.github/scripts/start-window.sh" --now "$now" 2>&1)
+            wrc=$?
+            printf '%s\n' "$wout"
+            if [ "$wrc" != "0" ]; then
+              live_window_error=true
+              echo "::warning::start-window check failed; holding automatic relay (fail-closed)"
+              return 0
+            fi
+            wallow=$(printf '%s\n' "$wout" | sed -n 's/^allowed=//p' | tail -1)
+            wnext=$(printf '%s\n' "$wout" | sed -n 's/^next_at=//p' | tail -1)
+            case "$wallow" in
+              true)
+                live_window_blocked=false
+                ;;
+              false)
+                live_window_blocked=true
+                live_window_next_at="$wnext"
+                ;;
+              *)
+                live_window_error=true
+                echo "::warning::start-window check returned no valid decision; holding automatic relay (fail-closed)"
+                ;;
+            esac
+            return 0
+          }
+          apply_start_window_gate() {
+            if [ "$allow" = "true" ]; then
+              check_start_window_now
+              if [ "$live_window_blocked" = "true" ]; then
+                allow=false
+                window_limit=true
+                window_resume_at="$live_window_next_at"
+                if [ "$live_window_error" = "true" ]; then window_error_flag=true; else window_error_flag=false; fi
+                echo "::notice::outside automatic start window; suppressing relay (next_at=${window_resume_at:-unknown}, error=$window_error_flag)"
+              fi
+            fi
+          }
           apply_budget_gate() {
             if [ "$budget_exhausted" = "true" ] && [ "$allow" = "true" ]; then
               allow=false
@@ -1207,14 +1344,34 @@ jobs:
             fi
           }
           emit_allow_relay() {
+            apply_start_window_gate
             apply_budget_gate
             echo "allow_relay=$allow" >> "$GITHUB_OUTPUT"
+            if [ "$window_limit" = "true" ]; then
+              echo "window_limit=true" >> "$GITHUB_OUTPUT"
+              echo "window_resume_at=$window_resume_at" >> "$GITHUB_OUTPUT"
+              echo "window_error=$window_error_flag" >> "$GITHUB_OUTPUT"
+            fi
             if [ "$budget_limit" = "true" ]; then
               echo "budget_limit=true" >> "$GITHUB_OUTPUT"
               echo "budget_resume_at=$budget_resume_at" >> "$GITHUB_OUTPUT"
               echo "budget_error=$budget_error_flag" >> "$GITHUB_OUTPUT"
             fi
           }
+          if [ "$window_in" = "true" ]; then
+            # R3978: reserve was skipped because automatic start was outside
+            # the CST window (or the start-window helper failed). Normal hold:
+            # never touch CI_FAIL_STREAK or CI_LOOP_PAUSED; the watchdog retries.
+            window_limit=true
+            window_resume_at="$window_next_in"
+            if [ "$window_error_in" = "true" ]; then window_error_flag=true; fi
+            allow=false
+            window_prestart_hold=true
+            echo "window_prestart_hold=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::automatic start window unavailable before start; holding the relay without touching failure streaks"
+            emit_allow_relay
+            exit 0
+          fi
           if [ "$budget_in" = "false" ]; then
             # R3911: reserve was denied after preflight (a concurrent/race
             # spend, a lowered limit, or a ledger API failure). Restore/select/
@@ -1470,6 +1627,20 @@ jobs:
           RECOVERY_COOLDOWN_S=1800
           maybe_dispatch_recovery() {
             local why="$1" last now out rc
+            # R3978: clean recovery dispatch is an automatic start. Check the
+            # start window before the budget gate and never dispatch outside
+            # it; only suppress an otherwise allowed relay (real pauses keep
+            # ownership when allow=false).
+            check_start_window_now
+            if [ "$live_window_blocked" = "true" ]; then
+              if [ "$allow" = "true" ]; then
+                window_limit=true
+                window_resume_at="$live_window_next_at"
+                if [ "$live_window_error" = "true" ]; then window_error_flag=true; fi
+              fi
+              echo "::notice::outside automatic start window; not dispatching clean recovery"
+              return 1
+            fi
             if [ "$budget_exhausted" = "true" ]; then
               echo "::notice::run budget exhausted; not dispatching clean recovery"
               return 1
@@ -2033,6 +2204,52 @@ jobs:
             echo "egress retry backoff: sleeping ${relay_delay}s before dispatching a fresh runner"
             sleep "$relay_delay"
           fi
+          # R3978: relay is an automatic start. Re-check the CST start window
+          # after any backoff delay and right before dispatch; missing/failed/
+          # malformed helper fails closed. A window hold is a normal wait, not
+          # a failed relay: relayed=false and exit 0 (the watchdog retries).
+          window_blocked=false
+          window_next_at=""
+          window_error="false"
+          if [ -f "$GITHUB_WORKSPACE/.github/scripts/start-window.sh" ]; then
+            wnow=$(date +%s)
+            wout=$(bash "$GITHUB_WORKSPACE/.github/scripts/start-window.sh" --now "$wnow" 2>&1)
+            wrc=$?
+            printf '%s\n' "$wout"
+            if [ "$wrc" = "0" ]; then
+              wallow=$(printf '%s\n' "$wout" | sed -n 's/^allowed=//p' | tail -1)
+              case "$wallow" in
+                true)
+                  window_blocked=false
+                  ;;
+                false)
+                  window_blocked=true
+                  window_next_at=$(printf '%s\n' "$wout" | sed -n 's/^next_at=//p' | tail -1)
+                  echo "::notice::outside automatic start window; suppressing relay (next_at=${window_next_at:-unknown})"
+                  ;;
+                *)
+                  window_blocked=true
+                  window_error="true"
+                  echo "::warning::start-window check returned no valid decision; suppressing relay (fail-closed)"
+                  ;;
+              esac
+            else
+              window_blocked=true
+              window_error="true"
+              echo "::warning::start-window check failed; suppressing relay (fail-closed)"
+            fi
+          else
+            window_blocked=true
+            window_error="true"
+            echo "::warning::start-window.sh unavailable; suppressing relay (fail-closed)"
+          fi
+          if [ "$window_blocked" = "true" ]; then
+            echo "relayed=false" >> "$GITHUB_OUTPUT"
+            echo "window_limit=true" >> "$GITHUB_OUTPUT"
+            echo "window_resume_at=$window_next_at" >> "$GITHUB_OUTPUT"
+            echo "window_error=$window_error" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           relayed=0
           for attempt in 1 2 3; do
             # R2579: never inherit the repository default branch. It was once
@@ -2085,6 +2302,13 @@ jobs:
           R2651_BUDGET_RESUME_AT: ${{ steps.failure_guard.outputs.budget_resume_at }}
           R2651_BUDGET_ERROR: ${{ steps.failure_guard.outputs.budget_error }}
           R2651_BUDGET_PRESTART_HOLD: ${{ steps.failure_guard.outputs.budget_prestart_hold }}
+          R2651_WINDOW_LIMIT: ${{ steps.failure_guard.outputs.window_limit }}
+          R2651_WINDOW_RESUME_AT: ${{ steps.failure_guard.outputs.window_resume_at }}
+          R2651_WINDOW_ERROR: ${{ steps.failure_guard.outputs.window_error }}
+          R2651_WINDOW_PRESTART_HOLD: ${{ steps.failure_guard.outputs.window_prestart_hold }}
+          R2651_RELAY_WINDOW_LIMIT: ${{ steps.relay.outputs.window_limit }}
+          R2651_RELAY_WINDOW_RESUME_AT: ${{ steps.relay.outputs.window_resume_at }}
+          R2651_RELAY_WINDOW_ERROR: ${{ steps.relay.outputs.window_error }}
           R2651_EGRESS_RETRY: ${{ steps.failure_guard.outputs.egress_retry }}
           R2651_EGRESS_N: ${{ steps.failure_guard.outputs.egress_retry_count }}
           R2651_QUOTA_EVIDENCE: ${{ steps.failure_guard.outputs.quota_evidence }}
@@ -2111,6 +2335,16 @@ jobs:
           budget_resume_at="${R2651_BUDGET_RESUME_AT:-}"
           budget_error="${R2651_BUDGET_ERROR:-}"
           prestart_hold="${R2651_BUDGET_PRESTART_HOLD:-}"
+          window_limit="${R2651_WINDOW_LIMIT:-}"
+          window_resume_at="${R2651_WINDOW_RESUME_AT:-}"
+          window_error="${R2651_WINDOW_ERROR:-}"
+          window_prestart_hold="${R2651_WINDOW_PRESTART_HOLD:-}"
+          relay_window_limit="${R2651_RELAY_WINDOW_LIMIT:-}"
+          if [ "$window_limit" != "true" ] && [ "$relay_window_limit" = "true" ]; then
+            window_limit=true
+            window_resume_at="${R2651_RELAY_WINDOW_RESUME_AT:-}"
+            window_error="${R2651_RELAY_WINDOW_ERROR:-}"
+          fi
           egress_retry="${R2651_EGRESS_RETRY:-}"
           egress_n="${R2651_EGRESS_N:-}"
           round_end_extra="${R2651_ROUND_END_EXTRA_EXIT:-}"
@@ -2142,7 +2376,17 @@ jobs:
             err_line=$(printf '%s\n' "$err_src" | tr -d '\r' | sed -E 's/\\n.*$//; s/^.*cause="//' | cut -c1-160)
           fi
           reason="本轮结束（outcome=$outcome）"
-          if [ "$budget_limit" = "true" ]; then
+          if [ "$window_limit" = "true" ]; then
+            if [ "$window_error" = "true" ]; then
+              reason="启动时段状态不可用，暂不自动启动（稍后自动重试）"
+            else
+              resume_hint=""
+              if [ -n "$window_resume_at" ] && [ "$window_resume_at" -gt 0 ] 2>/dev/null; then
+                resume_hint=$(TZ="${TG_TZ:-Asia/Shanghai}" date -d "@$window_resume_at" '+%Y-%m-%d %H:%M %Z' 2>/dev/null || true)
+              fi
+              reason="不在允许自动启动时段（CST 08:00-12:00 / 14:00-23:00）${resume_hint:+，下次允许：$resume_hint}"
+            fi
+          elif [ "$budget_limit" = "true" ]; then
             if [ "$budget_error" = "true" ]; then
               reason="运行预算状态不可用，暂不接力（稍后自动重试）"
             else
@@ -2204,9 +2448,9 @@ jobs:
           fi
           # R3975: the budget hold overwrites `原因：` with the recovery hint,
           # which used to hide why the round actually ended. Keep that line and
-          # add the shared round-end reason (`本轮结束原因：`) for budget cards
-          # only; real pauses (allow=false) never set budget_limit and keep the
-          # unchanged non-budget card.
+          # add the shared round-end reason (`本轮结束原因：`) for budget/window
+          # hold cards only; real pauses (allow=false) never set those flags
+          # and keep the unchanged non-hold card.
           helper="$GITHUB_WORKSPACE/.github/scripts/round-end-reason.sh"
           . "$helper"
           quota_round=false
@@ -2214,7 +2458,7 @@ jobs:
             quota_round=true
           fi
           stop_round_reason=""
-          if [ "$budget_limit" = "true" ]; then
+          if [ "$budget_limit" = "true" ] || [ "$window_limit" = "true" ]; then
             stop_reset_fields=$(round_end_reset_fields "$watcher_reason" "$RUNNER_TEMP/opencode-errors.txt" "$(date +%s)" "${TG_TZ:-Asia/Shanghai}")
             stop_reset_hint=$(printf '%s\n' "$stop_reset_fields" | sed -n 's/^reset_hint=//p' | tail -1)
             stop_round_reason=$(env -i PATH="$PATH" \
@@ -2233,6 +2477,8 @@ jobs:
               RER_RECOVERY_RUN="$recovery_run" \
               RER_PRESTART_HOLD="$prestart_hold" \
               RER_BUDGET_ERROR="$budget_error" \
+              RER_WINDOW_PRESTART_HOLD="$window_prestart_hold" \
+              RER_WINDOW_ERROR="$window_error" \
               bash "$helper")
           fi
           # R2740: stop card = cause + run; only a failure adds exit + streak.
@@ -2245,14 +2491,20 @@ jobs:
           # R2797: a cancelled run superseded by a successor did not stop the
           # loop; label the card as a hand-off instead of a stop.
           [ -n "$cancelled_successor" ] && title="🔁 CI 已交接"
-          if [ "$budget_limit" = "true" ]; then
+          if [ "$window_limit" = "true" ]; then
+            if [ "$window_error" = "true" ]; then
+              title="⚠ 启动时段状态不可用"
+            else
+              title="⏳ 等待允许启动时段"
+            fi
+          elif [ "$budget_limit" = "true" ]; then
             if [ "$budget_error" = "true" ]; then
               title="⚠ CI 运行预算暂不可用"
             else
               title="⏳ 等待运行预算恢复"
             fi
           fi
-          if [ "$budget_limit" = "true" ] && [ -n "$stop_round_reason" ]; then
+          if { [ "$budget_limit" = "true" ] || [ "$window_limit" = "true" ]; } && [ -n "$stop_round_reason" ]; then
             text=$(printf '%s\n原因：%s\n本轮结束原因：%s\nrun %s' "$title" "$reason" "$stop_round_reason" "${GITHUB_RUN_ID:-?}")
           else
             text=$(printf '%s\n原因：%s\nrun %s' "$title" "$reason" "${GITHUB_RUN_ID:-?}")

@@ -26,6 +26,8 @@
 #   RER_RECOVERY_RUN     github.event.inputs.recovery
 #   RER_PRESTART_HOLD    failure_guard held before OpenCode ever ran
 #   RER_BUDGET_ERROR     run-budget ledger/state unavailable
+#   RER_WINDOW_PRESTART_HOLD  failure_guard held before OpenCode because of the start window
+#   RER_WINDOW_ERROR     start-window state unavailable/closed at relay time
 
 round_end_is_quota_round() {
   local watcher_reason="${1:-}"
@@ -92,8 +94,18 @@ round_end_reason_for() {
   local recovery_run="${RER_RECOVERY_RUN:-}"
   local prestart_hold="${RER_PRESTART_HOLD:-}"
   local budget_error="${RER_BUDGET_ERROR:-}"
+  local window_prestart_hold="${RER_WINDOW_PRESTART_HOLD:-}"
+  local window_error="${RER_WINDOW_ERROR:-}"
 
-  if [ "$prestart_hold" = "true" ]; then
+  if [ "$window_prestart_hold" = "true" ]; then
+    # R3978: start-window holds have their own wording and never masquerade as
+    # a run-budget failure.
+    if [ "$window_error" = "true" ]; then
+      printf '%s' "启动时段状态不可用，启动前检查未通过（OpenCode 未运行）"
+    else
+      printf '%s' "不在允许启动时段，启动前检查未通过（OpenCode 未运行）"
+    fi
+  elif [ "$prestart_hold" = "true" ]; then
     if [ "$budget_error" = "true" ]; then
       printf '%s' "运行预算状态不可用，启动前预留未通过（OpenCode 未运行）"
     else

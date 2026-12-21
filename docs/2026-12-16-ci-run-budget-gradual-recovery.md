@@ -32,6 +32,13 @@
   通知）。若 attempt 被外部取消/杀掉而未写结束行，`failure_guard`
   用 `opencode-active-start -> OPENCODE_END_T0` 保守收尾，不把后续
   上传/发布/通知耗时计进 OpenCode 预算。
+- **自动启动避开 CST 23:00-08:00 与 12:00-14:00（R3978）**：自动启动
+  只允许在 CST（Asia/Shanghai，UTC+8，无夏令时）`08:00-12:00` 与
+  `14:00-23:00` 内进行；边界 `08:00`、`14:00` 允许，`12:00`、`23:00`
+  起禁止。手动 UI dispatch 与 Telegram `/start` 唤醒是显式用户启动，
+  只绕过启动时段闸，仍受运行预算门槛约束。判据是独立纯 helper
+  `scripts/start-window.sh`（非法输入非零退出），所有自动调用点对
+  缺失/失败/非法输出 fail-closed。
 - 没有“整点重置”或 12h 窗口；旧 `CI_RUN_BUDGET_WINDOW_SECONDS`、
   `CI_RUN_BUDGET_EARLY_START_SECONDS`、`CI_RUN_BUDGET_MIN_START_SECONDS`
   不再读取。
@@ -130,25 +137,40 @@ CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github
   干净恢复结束/watcher/配额 429/环境还原失败/出口选择失败），避免两张卡
   口径漂移。启动前 `reserve` 被拒或账本状态不可用时 OpenCode 从未运行，
   标注为「启动前预留未通过（OpenCode 未运行）」，不误报为普通 skipped 轮。
+- R3978：自动启动时段 hold 与预算不足完全分离：`window_limit=true` /
+  `window_resume_at` / `window_error` 独立输出，绝不误报
+  `budget_limit`。停止卡标题为「⏳ 等待允许启动时段」（状态不可用时
+  「⚠ 启动时段状态不可用」），原因写明允许窗口与下次允许时间，并保留
+  `本轮结束原因：` 行（新增启动前「不在允许启动时段，启动前检查未通过
+  （OpenCode 未运行）」/「启动时段状态不可用，启动前检查未通过」）。
+  启动前窗口 hold 不改变 `CI_FAIL_STREAK` / `CI_LOOP_PAUSED`；窗口 hold
+  使 `allow_relay=false`，所以 `Notify round end` 不会先发「接力中」卡。
+  真实暂停（空闲超时、3 连败、运营者取消/暂停、恢复已派发）仍保持优先。
 - 真实暂停原因（空闲超时、连续 3 次失败、运营者暂停）与
   `CI_LOOP_PAUSED=true` 保持优先，不会被预算卡覆盖（`budget_limit` 只在
   `allow=true` 被预算闸抑制时置位）。
 - `watchdog.yml` 每 10 分钟检查：普通自动派发使用 `--mode auto`
   （需攒满 90m）并派发 `start_source=auto`；检测到主 Bot `/start` 时
   使用 `--mode user`（需至少 30m）并派发 `start_source=user`。预算不足
-  时打印 `next_at` 并跳过 dispatch，不写 `CI_LOOP_PAUSED`。
+  时打印 `next_at` 并跳过 dispatch，不写 `CI_LOOP_PAUSED`。普通 tick
+  先过自动启动时段闸（`allowed=false` 或 helper 缺失/失败/非法即
+  干净跳过），`/start` 用户启动只绕过时段闸，预算闸继续生效。
 
 ## Workflow 接线
 
 `iterate.yml`：
 
-1. `preflight`（`Stale commit check`）在 stale-code 守卫之前按
-   `CI_RUN_BUDGET_START_MODE` 跑 `run-budget.sh check --mode ...`；
-   `SMOKE != true` 时预算不足或检查失败直接 `verdict=run=false`，整个
-   iterate job 不启动。`smoke` 一次性测试绕过预算。
+1. `preflight`（`Stale commit check`）在 stale-code 守卫之前先按
+   `CI_RUN_BUDGET_START_MODE` 检查启动时段（`auto` 且非 `smoke`），
+   再跑 `run-budget.sh check --mode ...`；`SMOKE != true` 时预算不足
+   或时段关闭/检查失败直接 `verdict=run=false`，整个 iterate job 不
+   启动。`smoke` 一次性测试绕过预算与时段。
 2. `Reserve run budget (gradual recovery)` 在 `Acquire lock` 之后、
-   `Prepare target workspace` 之前执行，传 `--now "$now" --mode "$mode"`；
-   输出 `available/token/start/allowance/deadline_offset/next_at/error`。
+   `Prepare target workspace` 之前执行；`mode=auto` 先检查启动时段，
+   关闭或异常时不预留预算，输出 `available=false` 及独立的
+   `window_blocked/window_next_at/window_error`。允许时才传
+   `--now "$now" --mode "$mode"` 预留，输出
+   `available/token/start/allowance/deadline_offset/next_at/error`。
    失败或不可用时跳过本轮，由 `failure_guard` 走干净的 hold，不写失败
    计数也不暂停循环。
 3. `Run OpenCode` 接收 `CI_RUN_BUDGET_DEADLINE_OFFSET`；`run-opencode.sh`
@@ -158,20 +180,29 @@ CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github
 5. `failure_guard` 在进入任何策略分支前读取区间文件并调用
    `run-budget.sh finalize --mode auto --token ... --intervals ... --now "$post_t0"`；
    被杀 attempt 用 `OPENCODE_END_T0` 收尾。预算不足时先走策略前 hold
-   分支，再通过 `emit_allow_relay` 输出结果。
-6. `maybe_dispatch_recovery` 在预算耗尽时不派发 clean recovery。
-7. relay 与 clean recovery 派发均带 `start_source=auto`，按自动门槛
+   分支，再通过 `emit_allow_relay` 输出结果。R3978 增窗口输入与
+   `window_prestart_hold` 早退分支（不触 streak/pause）；`emit_allow_relay`
+   先过启动时段闸再过预算闸，窗口关闭/异常只发 `window_*` 字段。
+6. `maybe_dispatch_recovery` 在窗口关闭/异常或预算耗尽时不派发
+   clean recovery（窗口优先），真实暂停优先于窗口标记。
+7. relay 在退避等待后、派发前二次检查启动时段；关闭/异常时输出
+   `relayed=false` + `window_limit/window_resume_at/window_error` 并
+   正常退出（`Notify loop stop` 合并这些标记显示等待时段卡）。
+8. relay 与 clean recovery 派发均带 `start_source=auto`，按自动门槛
    （90m）判定。
-8. `stale-run-guard.sh` 的替换派发同样带 `start_source=auto`。
+9. `stale-run-guard.sh` 的替换派发同样带 `start_source=auto`，且仅在
+   上下文为 supersede 时先检查启动时段；关闭/缺失/失败/非法输出时
+   不派发替换并 `emit false`（fail-closed idle）。
 
 `watchdog.yml`：
 
 - 显式 checkout `ref: main`，使用与 iterate 相同的五个预算默认参数；
 - 先查 live run、窥视 `/start`、处理暂停/取消与 workflow 状态，再按
   来源选择预算模式（普通 tick `--mode auto`，`/start` 唤醒
-  `--mode user`）检查并派发；`dispatch_src` 决定 `start_source`（普通
-  `auto`，`/start` 为 `user`）。预算检查在 dispatch 之前，失败/不足不
-  派发也不暂停循环。
+  `--mode user`）。普通 tick 在预算检查前先检查启动时段，关闭/异常
+  打印提示并跳过 dispatch；`/start` 用户启动打印绕过时段闸但继续走
+  预算检查。`dispatch_src` 决定 `start_source`（普通 `auto`，`/start`
+  为 `user`）。预算检查在 dispatch 之前，失败/不足不派发也不暂停循环。
 
 ## 验证
 
@@ -199,3 +230,12 @@ CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github
 `tg-start-wake.test.sh` 覆盖 `/start` 只读窥视 helper 与 watchdog
 接线（顺序、暂停/取消保持、workflow/双模式预算门、`user` vs `auto`
 来源与门槛）。
+
+`start-window.test.sh` 覆盖 R3978：CST 边界矩阵（07:59/08:00、11:59/
+12:00、13:59/14:00、22:59/23:00、23:59/00:00、跨日与跨年、
+`next_at/next_at_cst`、UTC 映射）、非法参数/错误码、`round-end-reason.sh`
+窗口启动前原因与优先级，以及 iterate/watchdog/guard/sync 静态接线锁；
+`run-budget.test.sh` / `stale-run-guard.test.sh` / `tg-start-wake.test.sh`
+补充 window 与预算隔离、supersede 门禁与 `/start` 绕过的动态/静态验证；
+`relay-snapshot-wait.test.sh` 动态验证自动接力在窗口关闭时不补拍、不派发，
+输出 `relayed=false/window_limit/window_resume_at` 并正常退出。

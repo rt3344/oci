@@ -10,10 +10,13 @@
 #   1. resolve the current main tip;
 #   2. if this run is already on that tip -> run the round;
 #   3. if a successor is already queued/running on the tip -> stay idle;
-#   4. otherwise dispatch one replacement at main and stay idle.
-# Every uncertain path (API failure, missing jq, dispatch failure, bad input)
-# fails OPEN: the round runs. A guard that stops the loop would be far worse
-# than the waste it prevents.
+#   4. otherwise dispatch one replacement at main (only inside the automatic
+#      start window) and stay idle.
+# R3978: on SUPERSEDE only, a closed/unavailable start window refuses the
+# automatic replacement dispatch and stays idle (fail-closed). This is not a
+# stale-code round. Every other uncertain path (API failure, missing jq,
+# dispatch failure, bad input) fails OPEN: the round runs. A guard that stops
+# the loop would be far worse than the waste it prevents.
 #
 # Contract: the verdict is written to $GUARD_OUT as `run=true` or `run=false`.
 # Logs go to stdout. The script itself always exits 0 when it produced a
@@ -34,6 +37,44 @@ decide() {
     printf 'skip'; return 0
   fi
   printf 'supersede'
+}
+
+# R3978: replacement dispatch is an automatic start and must respect the CST
+# start window. Returns 0 only when the helper explicitly says allowed=true;
+# missing/failed/malformed checks are fail-closed idle.
+window_allows_auto_start() {
+  local dir script out allowed next
+  dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  script="${START_WINDOW_SCRIPT:-$dir/start-window.sh}"
+  if [ ! -f "$script" ]; then
+    echo "::warning::stale-run-guard: start-window.sh missing; not dispatching a replacement (fail-closed idle)"
+    return 1
+  fi
+  if [ -n "${START_WINDOW_NOW:-}" ]; then
+    out=$(bash "$script" --now "$START_WINDOW_NOW" 2>&1) || {
+      printf '%s\n' "$out" || true
+      echo "::warning::stale-run-guard: start-window check failed; not dispatching a replacement (fail-closed idle)"
+      return 1
+    }
+  else
+    out=$(bash "$script" 2>&1) || {
+      printf '%s\n' "$out" || true
+      echo "::warning::stale-run-guard: start-window check failed; not dispatching a replacement (fail-closed idle)"
+      return 1
+    }
+  fi
+  allowed=$(printf '%s\n' "$out" | sed -n 's/^allowed=//p' | tail -1)
+  case "$allowed" in
+    true)
+      return 0 ;;
+    false)
+      next=$(printf '%s\n' "$out" | sed -n 's/^next_at_cst=//p' | tail -1)
+      echo "::notice::stale-run-guard: automatic start window is closed (next=${next:-unknown}); not dispatching a replacement"
+      return 1 ;;
+    *)
+      echo "::warning::stale-run-guard: start-window check returned no valid decision; not dispatching a replacement (fail-closed idle)"
+      return 1 ;;
+  esac
 }
 
 main() {
@@ -78,6 +119,10 @@ main() {
       echo "::notice::stale-run-guard: run ${run_sha:0:8} is superseded by ${tip:0:8}; a successor is already queued, not starting a round"
       emit false ;;
     supersede)
+      if ! window_allows_auto_start; then
+        emit false
+        return 0
+      fi
       # R3946: a replacement dispatch is automatic, never a user start.
       if gh workflow run iterate.yml -f start_source=auto --ref main >/dev/null 2>&1; then
         dispatch_ok=1

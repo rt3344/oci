@@ -160,6 +160,17 @@ checks.append(("/start wake gets the 30m user gate and normal tick the 90m auto 
                and 'CI_RUN_BUDGET_USER_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_USER_MIN_START_SECONDS || \'1800\' }}' in wd))
 checks.append(("self-test is registered in iterate.yml with a wall-clock cap",
                'timeout 300 bash .github/scripts/tg-start-wake.test.sh' in wf))
+checks.append(("R3978: watchdog auto dispatch checks automatic start window before budget and dispatch",
+               'if [ "$dispatch_src" = "auto" ]; then' in wd
+               and "start-window.sh" in wd
+               and wd.index('if [ "$dispatch_src" = "auto" ]; then') < wd.index('run-budget.sh check --mode "$budget_mode" --repo "$repo"')
+               and wd.index('run-budget.sh check --mode "$budget_mode" --repo "$repo"') < wd.index('gh workflow run iterate.yml')
+               and "outside automatic start window (CST 08:00-12:00 / 14:00-23:00); watchdog will retry later" in wd
+               and "start-window.sh missing; skipping automatic dispatch (fail-closed)" in wd))
+checks.append(("R3978: /start wake is a user start bypassing only the start-window gate",
+               'dispatch_src="user"' in wd
+               and wd.index('if [ "$wake" = "true" ]; then') < wd.index('if [ "$dispatch_src" = "auto" ]; then')
+               and 'bypassing the automatic start-window gate (budget gate still applies)' in wd))
 for name, cond in checks:
     print(("PASS" if cond else "FAIL") + "  " + name)
 sys.exit(0 if all(c for _, c in checks) else 1)
