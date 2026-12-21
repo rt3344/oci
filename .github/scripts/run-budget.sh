@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
 # R3952: gradual-recovery run-time budget for the CI loop.
-# R3982: default gradual recovery is 8s -> 1s (was 10s -> 1s); R remains
-# configurable through CI_RUN_BUDGET_RECOVERY_DIVISOR.
 #
-# Operator policy (2026-12-18; recovery rate updated 2026-12-21):
-#   * Budget recovers gradually at 1/R of elapsed wall time (default R=8):
-#     every 8 seconds of wall clock restores 1 second of allowance, both
+# Operator policy (2026-12-18):
+#   * Budget recovers gradually at 1/R of elapsed wall time (default R=10):
+#     every 10 seconds of wall clock restores 1 second of allowance, both
 #     while a round is running and while it is idle.
 #   * Automatic starts (schedule, watchdog, relay, auto recovery) need at
 #     least 90m of accumulated allowance: remaining >=
@@ -47,7 +45,7 @@ CMD="${1:-}"
 
 VAR="${CI_RUN_BUDGET_LEDGER_VAR:-CI_RUN_BUDGET_LEDGER}"
 LIMIT="${CI_RUN_BUDGET_LIMIT_SECONDS:-5400}"
-RECOVERY_DIVISOR="${CI_RUN_BUDGET_RECOVERY_DIVISOR:-8}"
+RECOVERY_DIVISOR="${CI_RUN_BUDGET_RECOVERY_DIVISOR:-10}"
 MARGIN="${CI_RUN_BUDGET_TAIL_MARGIN_SECONDS:-120}"
 AUTO_MIN="${CI_RUN_BUDGET_AUTO_MIN_START_SECONDS:-5400}"
 USER_MIN="${CI_RUN_BUDGET_USER_MIN_START_SECONDS:-1800}"
@@ -102,8 +100,8 @@ esac
 
 case "$LIMIT" in ''|*[!0-9]*) LIMIT=5400 ;; esac
 [ "$LIMIT" -gt 0 ] 2>/dev/null || LIMIT=5400
-case "$RECOVERY_DIVISOR" in ''|*[!0-9]*) RECOVERY_DIVISOR=8 ;; esac
-if [ "$RECOVERY_DIVISOR" -lt 2 ] 2>/dev/null; then RECOVERY_DIVISOR=8; fi
+case "$RECOVERY_DIVISOR" in ''|*[!0-9]*) RECOVERY_DIVISOR=10 ;; esac
+if [ "$RECOVERY_DIVISOR" -lt 2 ] 2>/dev/null; then RECOVERY_DIVISOR=10; fi
 case "$MARGIN" in ''|*[!0-9]*) MARGIN=120 ;; esac
 # A tail margin >= the limit could never launch; clamp to limit-1 (0 when
 # limit=1) so custom test/operator values still have a well-defined decision.
