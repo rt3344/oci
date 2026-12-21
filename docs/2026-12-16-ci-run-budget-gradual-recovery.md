@@ -1,13 +1,13 @@
-# CI 运行预算：渐进恢复与只计 OpenCode 运行（R3916 → R3952）
+# CI 运行预算：渐进恢复与只计 OpenCode 运行（R3916 → R3952 → R3982）
 
-日期：2026-12-16（R3916）；2026-12-17 更新（R3946 → R3952）
+日期：2026-12-16（R3916）；2026-12-17 更新（R3946 → R3952）；2026-12-21 更新（R3982，默认恢复速率 8s→1s）
 
-## 现行规则（R3952）
+## 现行规则（R3952 / R3982）
 
 - 总预算 `CI_RUN_BUDGET_LIMIT_SECONDS` 默认 `5400` 秒（90 分钟）。
 - **渐进恢复**：每经过 `CI_RUN_BUDGET_RECOVERY_DIVISOR` 秒真实墙钟
-  恢复 1 秒预算（默认 `10`，即每 10 秒恢复 1 秒）。运行中和空闲时都
-  按真实时间恢复。
+  恢复 1 秒预算（R3982 起默认 `8`，即每 8 秒恢复 1 秒）。运行中和
+  空闲时都按真实时间恢复；仍可通过仓库变量覆盖。
 - **自动启动需要攒满 90 分钟**：schedule、watchdog 普通 tick、relay、
   clean recovery、stale-run-guard 替换派发都按 `--mode auto` 检查，
   必须满足 `remaining >= CI_RUN_BUDGET_AUTO_MIN_START_SECONDS`（默认
@@ -48,7 +48,7 @@
 | 仓库变量 | 默认 | 含义 |
 | --- | --- | --- |
 | `CI_RUN_BUDGET_LIMIT_SECONDS` | `5400` | 预算上限（秒，90 分钟） |
-| `CI_RUN_BUDGET_RECOVERY_DIVISOR` | `10` | 每 `R` 秒真实时间恢复 1 秒；`<2` 或非数字回退 10 |
+| `CI_RUN_BUDGET_RECOVERY_DIVISOR` | `8` | 每 `R` 秒真实时间恢复 1 秒（R3982）；`<2` 或非数字回退 8 |
 | `CI_RUN_BUDGET_TAIL_MARGIN_SECONDS` | `120` | 截止时间前留给收尾/抖动的余量；`>= limit` 时钳制为 `limit-1` |
 | `CI_RUN_BUDGET_AUTO_MIN_START_SECONDS` | `5400` | 自动启动所需最低剩余额度（攒满 90 分钟）；钳制在 `margin+1 .. limit` |
 | `CI_RUN_BUDGET_USER_MIN_START_SECONDS` | `1800` | 用户启动所需最低剩余额度（30 分钟）；钳制在 `margin+1 .. limit` |
@@ -86,16 +86,16 @@ CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github
 - `R = recovery_divisor`。每个区间在 `start` 时一次性记入
   `(end-start)*R` 的缩放债务；真实时间每过 1 秒债务减 1（即恢复
   `1/R` 秒预算），下限 0。
-- 运行中净消耗 `(R-1)/R` 秒/秒（默认 `9/10`）；满额 5400s 在持续
-  运行到 deadline 时最多跑 `floor((5400-120)*10/9) = 5866s`，结算后
-  正好留下 120s 尾留，之后需逐步恢复到对应门槛才能再启动。
+- 运行中净消耗 `(R-1)/R` 秒/秒（R3982 默认 `7/8`）；满额 5400s 在
+  持续运行到 deadline 时最多跑 `floor((5400-120)*8/7) = 6034s`，
+  结算后正好留下 120s 尾留，之后需逐步恢复到对应门槛才能再启动。
 - `reserve` 写入最坏情况毛时长区间
-  `floor(allowance*R/(R-1))`（满额 6000s）。若 runner 在 `finalize`
-  前被杀/取消，这条保守区间留在账本中，只能按 1/10 速度渐进恢复，
+  `floor(allowance*R/(R-1))`（满额 6171s）。若 runner 在 `finalize`
+  前被杀/取消，这条保守区间留在账本中，只能按 1/8 速度渐进恢复，
   无法靠崩溃绕过上限。
 - `reserve` 输出的 `start` 是预留时刻，`deadline_offset` 是**从实际
   OpenCode 启动时刻起**的偏移
-  `floor((allowance-margin)*R/(R-1))`（满额 5866s）。`run-opencode.sh`
+  `floor((allowance-margin)*R/(R-1))`（满额 6034s）。`run-opencode.sh`
   在首次 attempt 真正启动 OpenCode 前用当前时间加该偏移设置
   `RUN_OPENCODE_DEADLINE`，热切换 `exec` 继承同一绝对截止时间，不再
   重锚；准备阶段不再缩短 OpenCode 可运行时间。
@@ -129,7 +129,7 @@ CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github
   `emit_allow_relay` 抑制接力，输出 `budget_limit=true` 与
   `budget_resume_at/next_at`；停止卡标题为「⏳ 等待运行预算恢复」（状态
   不可用时「⚠ CI 运行预算暂不可用」），正文说明自动续跑需剩余运行预算
-  至少恢复 90 分钟（每 10 秒恢复 1 秒）并给出预计时间。
+  至少恢复 90 分钟（R3982 起每 8 秒恢复 1 秒）并给出预计时间。
 - R3975：预算停止卡在保留上述预算 `原因：` 行的同时，紧接着标注
   `本轮结束原因：...`（仅 `budget_limit=true` 的预算卡）。原因由共享纯
   helper `scripts/round-end-reason.sh` 推导，与「Notify round end」卡的
@@ -208,11 +208,11 @@ CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github
 
 `run-budget.test.sh` 覆盖：
 
-- 默认配置 5400/10/120/5400/1800、非法配置回退与自定义上限/阈值；
+- R3982 默认配置 5400/8/120/5400/1800、非法配置回退与自定义上限/阈值；
 - 自动门槛：5399s 拒绝、5400s 允许；用户门槛：1400s/1799s 拒绝、
   1800s 允许，且不足时保持账本不变、没有 reset 旁路；
-- 10 秒空闲恢复 1 秒、600s 运行净消耗 540s、长轮次等待恢复；
-- 满额 5866s 到期正好留 120s 尾留；6000s 崩溃预留渐进恢复；
+- 8 秒空闲恢复 1 秒、600s 运行净消耗 525s、长轮次等待恢复；
+- 满额 6034s 到期正好留 120s 尾留；6171s 崩溃预留渐进恢复；
 - 空区间 0 时长结算、跳过/失败轮次立即释放、多 attempt 区间合并、
   旧区间剪枝、损坏/超长区间与 API 失败 fail-closed；
 - `iterate.yml` 的 `OPENCODE_END_T0` 边界顺序、`watchdog.yml` 双模式

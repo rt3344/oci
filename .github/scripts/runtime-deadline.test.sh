@@ -194,19 +194,19 @@ anchor_at() {
   )
 }
 ANCHOR_ENV="$(mktemp "${TMPDIR:-/tmp}/rtdl-env.XXXXXX")"
-ANCHORED=$(anchor_at "$FAKE_NOW" "$ANCHOR_ENV" 5866 "$((FAKE_NOW + 21600))")
-[ "$ANCHORED" -eq "$((FAKE_NOW + 5866))" ]
-ck "R3946: 满额 90m 预算偏移 5866s 从实际 OpenCode 启动锚定并缩短 6h deadline" $?
-[ "$(cat "$ANCHOR_ENV" 2>/dev/null)" = "RUN_OPENCODE_DEADLINE=$((FAKE_NOW + 5866))" ]
+ANCHORED=$(anchor_at "$FAKE_NOW" "$ANCHOR_ENV" 6034 "$((FAKE_NOW + 21600))")
+[ "$ANCHORED" -eq "$((FAKE_NOW + 6034))" ]
+ck "R3946: 满额 90m 预算偏移 6034s 从实际 OpenCode 启动锚定并缩短 6h deadline" $?
+[ "$(cat "$ANCHOR_ENV" 2>/dev/null)" = "RUN_OPENCODE_DEADLINE=$((FAKE_NOW + 6034))" ]
 ck "R3946: 锚定后的绝对 deadline 写入 GITHUB_ENV 供收尾/后继步骤读取" $?
 rm -f "$ANCHOR_ENV"
-KEEP_SHORTER=$(anchor_at "$FAKE_NOW" "" 5866 "$((FAKE_NOW + 2000))")
+KEEP_SHORTER=$(anchor_at "$FAKE_NOW" "" 6034 "$((FAKE_NOW + 2000))")
 [ "$KEEP_SHORTER" -eq "$((FAKE_NOW + 2000))" ]
 ck "R3946: 预算偏移不能延长更早的 6h/显式 deadline" $?
 NEVER_EXTEND=$(anchor_at "$FAKE_NOW" "" 40000 "$((FAKE_NOW + 21000))")
 [ "$NEVER_EXTEND" -eq "$((FAKE_NOW + 21000))" ]
 ck "R3946: 超大偏移不能越过 6h 硬上限" $?
-HOT_KEEP=$(anchor_at "$FAKE_NOW" "" 5866 "$((FAKE_NOW + 2000))" 1)
+HOT_KEEP=$(anchor_at "$FAKE_NOW" "" 6034 "$((FAKE_NOW + 2000))" 1)
 [ "$HOT_KEEP" -eq "$((FAKE_NOW + 2000))" ]
 ck "R3946: 热切换 exec 不重新锚定（attempt>0 跳过）" $?
 INVALID_OFFSET=$(anchor_at "$FAKE_NOW" "" "bad" "$((FAKE_NOW + 21600))")

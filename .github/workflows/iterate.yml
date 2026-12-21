@@ -78,13 +78,14 @@ env:
   SESSIONS_REPO: ${{ vars.SESSIONS_REPO }}
   SESSIONS_DIR: /home/runner/work/sessions
   TARGETS_DIR: /home/runner/work/targets
-  # R3952: gradual run-time budget recovers 1s per 10s of elapsed wall time
-  # (running or idle). Automatic starts (relay, recovery, watchdog) need
-  # >=90m accumulated allowance; user starts (manual dispatch or Telegram
-  # /start) need >=30m. There is no reset bypass. Only actual OpenCode runtime
-  # is charged at finalize.
+  # R3952: gradual run-time budget recovers 1s per 8s of elapsed wall time
+  # (R3982; default divisor 8, configurable via CI_RUN_BUDGET_RECOVERY_DIVISOR).
+  # Recovery continues while idle/running; automatic starts (relay, recovery,
+  # watchdog) need >=90m accumulated allowance; user starts (manual dispatch or
+  # Telegram /start) need >=30m. There is no reset bypass. Only actual OpenCode
+  # runtime is charged at finalize.
   CI_RUN_BUDGET_LIMIT_SECONDS: ${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS || '5400' }}
-  CI_RUN_BUDGET_RECOVERY_DIVISOR: ${{ vars.CI_RUN_BUDGET_RECOVERY_DIVISOR || '10' }}
+  CI_RUN_BUDGET_RECOVERY_DIVISOR: ${{ vars.CI_RUN_BUDGET_RECOVERY_DIVISOR || '8' }}
   CI_RUN_BUDGET_TAIL_MARGIN_SECONDS: ${{ vars.CI_RUN_BUDGET_TAIL_MARGIN_SECONDS || '120' }}
   CI_RUN_BUDGET_AUTO_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_AUTO_MIN_START_SECONDS || '5400' }}
   CI_RUN_BUDGET_USER_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_USER_MIN_START_SECONDS || '1800' }}
@@ -584,7 +585,7 @@ jobs:
         run: timeout 300 bash .github/scripts/idle-session-check.test.sh
 
       - name: Self-test gradual-recovery run budget
-        # R3952: 10s->1s recovery, automatic starts need >=90m and user starts
+        # R3952/R3982: 8s->1s recovery, automatic starts need >=90m and user starts
         # need >=30m with no reset bypass, and only actual OpenCode runtime is
         # charged. Offline fake gh + ledger: reserve/finalize, crash-conservative
         # pending interval, malformed/API fail-closed, and workflow/watchdog
@@ -2394,7 +2395,7 @@ jobs:
               if [ -n "$budget_resume_at" ] && [ "$budget_resume_at" -gt 0 ] 2>/dev/null; then
                 resume_hint=$(TZ="${TG_TZ:-Asia/Shanghai}" date -d "@$budget_resume_at" '+%Y-%m-%d %H:%M %Z' 2>/dev/null || true)
               fi
-              reason="自动续跑需剩余运行预算至少恢复 90 分钟（每 10 秒恢复 1 秒）${resume_hint:+（预计 $resume_hint）}"
+              reason="自动续跑需剩余运行预算至少恢复 90 分钟（每 8 秒恢复 1 秒）${resume_hint:+（预计 $resume_hint）}"
             fi
           elif [ "$recovery_dispatched" = "true" ]; then
             # R2755: the clean recovery run is the successor; do NOT claim the
