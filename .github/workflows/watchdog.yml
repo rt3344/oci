@@ -31,12 +31,12 @@ permissions:
 
 env:
   GH_TOKEN: ${{ secrets.CROSS_PAT }}
-  # R3952: same gradual-recovery run-budget policy as the iterate workflow.
-  # Automatic starts (normal watchdog tick) need >=90m accumulated allowance;
-  # user starts (/start wake) need >=30m. There is no reset bypass and only
-  # actual OpenCode runtime is charged at finalize.
+  # R3952/R3982: same gradual-recovery run-budget policy as the iterate workflow
+  # (default 8s -> 1s). Automatic starts (normal watchdog tick) need >=90m
+  # accumulated allowance; user starts (/start wake) need >=30m. There is no
+  # reset bypass and only actual OpenCode runtime is charged at finalize.
   CI_RUN_BUDGET_LIMIT_SECONDS: ${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS || '5400' }}
-  CI_RUN_BUDGET_RECOVERY_DIVISOR: ${{ vars.CI_RUN_BUDGET_RECOVERY_DIVISOR || '10' }}
+  CI_RUN_BUDGET_RECOVERY_DIVISOR: ${{ vars.CI_RUN_BUDGET_RECOVERY_DIVISOR || '8' }}
   CI_RUN_BUDGET_TAIL_MARGIN_SECONDS: ${{ vars.CI_RUN_BUDGET_TAIL_MARGIN_SECONDS || '120' }}
   CI_RUN_BUDGET_AUTO_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_AUTO_MIN_START_SECONDS || '5400' }}
   CI_RUN_BUDGET_USER_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_USER_MIN_START_SECONDS || '1800' }}
