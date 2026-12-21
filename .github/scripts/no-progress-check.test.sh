@@ -88,6 +88,12 @@ ck "age one second under threshold is ok" \
 # --- input guards ------------------------------------------------------------
 ck "non-numeric threshold falls back to the 900s default" \
   "$(run "$db" "9o0" | grep -q 'threshold=900s' && echo 0 || echo 1)"
+ck "NO_PROGRESS_STOP_SECONDS env is honored when threshold arg is empty" \
+  "$(NO_PROGRESS_STOP_SECONDS=500 bash "$CHECK" "$db" "" "$NOW" 2>/dev/null | grep -q 'threshold=500s' && echo 0 || echo 1)"
+ck "invalid NO_PROGRESS_STOP_SECONDS env falls back to 900s" \
+  "$(NO_PROGRESS_STOP_SECONDS=oops bash "$CHECK" "$db" "" "$NOW" 2>/dev/null | grep -q 'threshold=900s' && echo 0 || echo 1)"
+ck "empty threshold and unset env fall back to 900s" \
+  "$(env -u NO_PROGRESS_STOP_SECONDS bash "$CHECK" "$db" "" "$NOW" 2>/dev/null | grep -q 'threshold=900s' && echo 0 || echo 1)"
 ck "non-numeric now falls back to the wall clock" \
   "$(bash "$CHECK" "$tmp/frozen.db" 900 "abc" 2>/dev/null | grep -q '^stop no-progress' && echo 0 || echo 1)"
 

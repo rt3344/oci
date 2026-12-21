@@ -94,6 +94,14 @@ eq "default threshold stops past 5 minutes with elapsed" \
 printf '5000\n' > "$STATE"
 eq "non-numeric threshold falls back to 300s" \
   "$(IDLE_ACTIVE_CHECK="$TD/idle.sh" bash "$S" "$STATE" "oops" 5300)" "stop 300"
+printf '5000\n' > "$STATE"
+eq "CI_IDLE_STOP_SECONDS override is honored when arg is empty" \
+  "$(CI_IDLE_STOP_SECONDS=120 IDLE_ACTIVE_CHECK="$TD/idle.sh" bash "$S" "$STATE" "" 5120)" "stop 120"
+printf '5000\n' > "$STATE"
+eq "invalid CI_IDLE_STOP_SECONDS falls back to 300s" \
+  "$(CI_IDLE_STOP_SECONDS=oops IDLE_ACTIVE_CHECK="$TD/idle.sh" bash "$S" "$STATE" "" 5300)" "stop 300"
+eq "CI_IDLE_STOP_SECONDS=0 disables via env fallback" \
+  "$(CI_IDLE_STOP_SECONDS=0 IDLE_ACTIVE_CHECK="$TD/idle.sh" bash "$S" "$STATE" "" 9999)" "disabled"
 
 # --- wiring: the timer is actually consulted and the loop is paused --------
 ck "egress-watch starts the idle watchdog" \
@@ -116,14 +124,20 @@ ck "the stop card reports the idle pause with the real threshold" \
   "$(grep -qF 'R2651_IDLE_ROUND_LIMIT' "$YML" \
     && grep -qF '没有活跃会话超时' "$YML" \
     && grep -qF 'idle timeout' "$YML" && echo 0 || echo 1)"
-ck "egress-watch defaults the idle threshold to 300s" \
-  "$(grep -qF 'CI_IDLE_STOP_SECONDS="${CI_IDLE_STOP_SECONDS:-300}"' "$EW" \
-    && grep -qF 'CI_IDLE_STOP_SECONDS=300' "$EW" && echo 0 || echo 1)"
-ck "idle-session-check defaults the invalid/missing threshold to 300s" \
-  "$(grep -qF 'CI_IDLE_STOP_SECONDS:-300' "$S" \
-    && grep -qF 'THRESHOLD=300' "$S" && echo 0 || echo 1)"
-ck "workflow defaults CI_IDLE_STOP_SECONDS to 300s (5 minutes)" \
-  "$(grep -qF "CI_IDLE_STOP_SECONDS: \${{ vars.CI_IDLE_STOP_SECONDS || '300' }}" "$YML" && echo 0 || echo 1)"
+LIB="$HERE/watchdog-config-lib.sh"
+ck "egress-watch normalizes idle settings via watchdog-config-lib.sh" \
+  "$(grep -qF 'watchdog_idle_stop_seconds' "$EW" \
+    && grep -qF 'watchdog_idle_poll_seconds' "$EW" && echo 0 || echo 1)"
+ck "idle-session-check normalizes threshold via watchdog-config-lib.sh" \
+  "$(grep -qF '. "$HERE/watchdog-config-lib.sh"' "$S" \
+    && grep -qF 'THRESHOLD="$(watchdog_idle_stop_seconds' "$S" && echo 0 || echo 1)"
+ck "watchdog-config-lib.sh owns the 300s/60s idle defaults" \
+  "$(grep -qF 'DEFAULT_CI_IDLE_STOP_SECONDS=300' "$LIB" \
+    && grep -qF 'DEFAULT_CI_IDLE_POLL_SECONDS=60' "$LIB" && echo 0 || echo 1)"
+ck "workflow passes idle vars through without numeric fallbacks" \
+  "$(grep -qF 'CI_IDLE_STOP_SECONDS: ${{ vars.CI_IDLE_STOP_SECONDS }}' "$YML" \
+    && grep -qF 'CI_IDLE_POLL_SECONDS: ${{ vars.CI_IDLE_POLL_SECONDS }}' "$YML" \
+    && ! grep -Eq 'CI_IDLE_(STOP|POLL)_SECONDS:.*\|\|' "$YML" && echo 0 || echo 1)"
 ck "the old 1800s default is gone from egress-watch" \
   "$(! grep -qF 'CI_IDLE_STOP_SECONDS:-1800' "$EW" && ! grep -qF 'CI_IDLE_STOP_SECONDS=1800' "$EW" && echo 0 || echo 1)"
 

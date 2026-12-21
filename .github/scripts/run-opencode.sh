@@ -94,6 +94,11 @@ printf '0 0 0 0\n' > "$EGRESS_DIR/host.pid"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=hot-switch-reason.sh
 . "$SCRIPT_DIR/hot-switch-reason.sh"
+# R3996: single-source stalled-host threshold fallback; the workflow only
+# passes ${{ vars.NO_OUTPUT_STOP_SECONDS }} (empty when unset).
+# shellcheck source=watchdog-config-lib.sh
+. "$SCRIPT_DIR/watchdog-config-lib.sh"
+NO_OUTPUT_STOP_SECONDS="$(watchdog_no_output_stop_seconds "${NO_OUTPUT_STOP_SECONDS:-}")"
 # R3330：运营者要求默认工作区统一放到 targets 根（不再区分桥自修/多项目）。
 # 新会话、恢复会话、rollover/CI 恢复创建的新会话都跟随宿主的 location。
 # 只把目录作为 opencode 的位置参数传入，**不要 cd**：本脚本大量依赖
@@ -1226,7 +1231,7 @@ else
     : > "$SUPERVISE_OUT"
     supervise_host "$HOST_WRAPPER_PID" "${WATCH_PID:-}" \
       "$EGRESS_DIR/stop" "$EGRESS_DIR/stop-stuck" \
-      "${NO_OUTPUT_STOP_SECONDS:-900}" \
+      "$NO_OUTPUT_STOP_SECONDS" \
       "$PLUGIN_LOG $EGRESS_DIR/proxy.log $RUN_LOG" \
       >"$SUPERVISE_OUT" &
     SUPERVISE_PID=$!
@@ -1236,9 +1241,9 @@ else
     # <<< cancel-safe supervise (test: cancel-supervise.test.sh) <<<
     HOST_WAITED=1
     if [ "$HOST_SUPERVISE" = "stalled" ]; then
-      echo "::error::no host output for ${NO_OUTPUT_STOP_SECONDS:-900}s (plugin/proxy/host logs all stale); ending the round instead of waiting for the job cap"
+      echo "::error::no host output for ${NO_OUTPUT_STOP_SECONDS}s (plugin/proxy/host logs all stale); ending the round instead of waiting for the job cap"
       tail -20 "$EGRESS_DIR/watch.log" 2>/dev/null | redact || true
-      notify_host_stalled "${HOST_PID:-?}" "${NO_OUTPUT_STOP_SECONDS:-900}"
+      notify_host_stalled "${HOST_PID:-?}" "$NO_OUTPUT_STOP_SECONDS"
       # R3848: ask Node for a diagnostic report before killing. --report-on-signal
       # runs in the signal handler, so it still has a chance to write a stack even
       # when the JS event loop is blocked (the freeze this fallback exists for).

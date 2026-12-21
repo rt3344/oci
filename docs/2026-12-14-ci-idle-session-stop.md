@@ -1,6 +1,6 @@
 # 5 分钟无活跃会话自动结束 CI
 
-日期：2026-12-14（R3849；R3911 将默认阈值由 1800s 调整为 300s）
+日期：2026-12-14（R3849；R3911 将默认阈值由 1800s 调整为 300s；R3996 将看门狗默认值与归一化单点收口到 `watchdog-config-lib.sh`）
 
 ## 问题
 
@@ -40,9 +40,18 @@
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `CI_IDLE_STOP_SECONDS` | `300` | 连续无活跃会话的停止阈值（5 分钟）；`0` 关闭该看门狗 |
-| `CI_IDLE_POLL_SECONDS` | `60` | 探测间隔（最小 1s；非法值回退 60） |
+| `CI_IDLE_POLL_SECONDS` | `60` | 探测间隔（最小 1s；非法值/0 回退 60） |
+| `NO_PROGRESS_STOP_SECONDS` | `900` | 活跃回合无 DB 写入阈值；`0` 关闭 |
+| `NO_PROGRESS_POLL_SECONDS` | `60` | no-progress 探测间隔（最小 1s；非法值/0 回退 60） |
+| `NO_OUTPUT_STOP_SECONDS` | `900` | 插件/代理/运行日志全静默阈值；`0` 关闭 |
+| `NO_OUTPUT_POLL_SECONDS` | `60` | no-output 探测间隔（最小 1s；非法值/0 回退 60） |
 
-两者都可以用仓库变量覆盖；非数字会被 `egress-watch.sh` 归一化，不会阻断启动。
+R3996 起六个看门狗参数的默认值与归一化统一收口到
+`scripts/watchdog-config-lib.sh`（`DEFAULT_*` 单点常量与 `watchdog_*` 纯函数）：
+`iterate.yml` 只透传 `${{ vars.<name> }}`，不再在 workflow 内写数字默认值；
+`egress-watch.sh`、`idle-session-check.sh`、`no-progress-check.sh`、
+`no-output-check.sh`、`run-opencode.sh` 都经同一 helper 归一化，空/非数字值
+回退默认，不会阻断启动。`rt3344/oci` 仓库变量显式配置这六个值。
 
 ## 为什么暂停而不是接力
 
@@ -61,7 +70,13 @@
 - 阈值为 0 时禁用；
 - 非法/未来时间戳不会误停；
 - 与 `egress-watch.sh`、`iterate.yml` 的接线（看门狗启动、停止原因、
-  清理、暂停分支、停止卡）都有断言。
+  清理、暂停分支、停止卡）都有断言；
+- `CI_IDLE_STOP_SECONDS` / `NO_PROGRESS_STOP_SECONDS` / `NO_OUTPUT_STOP_SECONDS`
+  环境变量覆盖与非法值回退默认。
+
+`watchdog-config.test.sh`（R3996）直接动态验证六个默认值、合法覆盖、
+非法/负数/空白/0 边界与消费脚本/workflow 接线；`egress-supervise.test.sh`
+锁定 `run-opencode.sh` 经 helper 归一化后传入 stalled 阈值。
 
 已注册到 `.github/workflows/iterate.yml` 的 self-test 列表，
 `test-registry.test.sh` 会强制检查注册。

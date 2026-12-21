@@ -232,8 +232,9 @@ ck "a stuck host ends the step without waiting on the unkillable child" \
   "$(grep -qF 'HOST_WAITED=0' "$RUN_OPENCODE" && echo 0 || echo 1)"
 ck "stuck stays in the failure class (no relay)" \
   "$(grep -qF '[ "$HOST_SUPERVISE" = "stuck" ] && RC=1' "$RUN_OPENCODE" && echo 0 || echo 1)"
-ck "the supervisor gets the no-output threshold and log files" \
-  "$(grep -qF '"${NO_OUTPUT_STOP_SECONDS:-900}"' "$RUN_OPENCODE" && echo 0 || echo 1)"
+ck "the supervisor gets the normalized no-output threshold and log files" \
+  "$(grep -qF 'watchdog_no_output_stop_seconds' "$RUN_OPENCODE" \
+    && grep -qF '"$NO_OUTPUT_STOP_SECONDS" \' "$RUN_OPENCODE" && echo 0 || echo 1)"
 ck "a stalled host is reported as its own failure class" \
   "$(grep -qF '[ "$HOST_SUPERVISE" = "stalled" ] && RC=1' "$RUN_OPENCODE" && echo 0 || echo 1)"
 ck "a stalled host alerts the operator" \

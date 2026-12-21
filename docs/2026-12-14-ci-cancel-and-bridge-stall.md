@@ -168,7 +168,8 @@ bash opencode/config/scripts/ci-check.sh
 
 - 若 host 处于不可中断 IO（D 状态），SIGKILL 也无法回收；`stuck` 路径只能
   让 step 以失败收尾，仍要人工换 runner。
-- `stalled` 复用 900s 阈值；若未来把 `NO_OUTPUT_STOP_SECONDS` 调得很大，
+- `stalled` 复用 `NO_OUTPUT_STOP_SECONDS`（R3996 起默认 900s 单点在
+  `watchdog-config-lib.sh`，仓库变量可覆盖）；若把它调得很大，
   零输出回合的兜底时间会同步变长。
 - 事件循环到底卡在哪一行仍未知；下一次冻结会留下 Node report（JS stack），
   但同步 syscall 的 C 栈仍需 `perf` / `gdb` 或 core dump 才能定位。

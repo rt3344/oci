@@ -581,10 +581,17 @@ jobs:
         run: timeout 900 bash .github/scripts/bot-sessions-active.test.sh
 
       - name: Self-test idle-session stop timer
-        # R3849/R3911: a healthy but unused round must end after 5 minutes
-        # without an active bot session, and the loop must pause instead of
-        # relaying another idle run. Fake probes + fake clock; wiring is locked.
+        # R3849/R3911/R3996: a healthy but unused round must end after the
+        # configured idle threshold without an active bot session, and the
+        # loop must pause instead of relaying another idle run. Fake probes +
+        # fake clock; wiring/defaults are locked.
         run: timeout 300 bash .github/scripts/idle-session-check.test.sh
+
+      - name: Self-test watchdog configuration
+        # R3996: idle/no-progress/no-output thresholds and polls normalize
+        # through watchdog-config-lib.sh (single-source defaults, invalid
+        # values fall back) and iterate.yml only passes repo variables.
+        run: timeout 300 bash .github/scripts/watchdog-config.test.sh
 
       - name: Self-test gradual-recovery run budget
         # R3952: 10s->1s recovery, automatic starts need >=90m and user starts
@@ -985,10 +992,15 @@ jobs:
           # without a bound the one-shot repair would idle until the 360m job cap.
           # 1800s is the recovery default; a non-zero manual budget still wins.
           BUDGET_SECONDS: ${{ github.event.inputs.recovery == 'true' && (github.event.inputs.budget_seconds != '0' && github.event.inputs.budget_seconds || '1800') || inputs.budget_seconds }}
-          # R3849/R3911: end a healthy but unused round after 5 minutes without
-          # any active bot session; failure_guard pauses the loop instead of
-          # relaying another idle run. 0 disables the probe.
-          CI_IDLE_STOP_SECONDS: ${{ vars.CI_IDLE_STOP_SECONDS || '300' }}
+          # R3849/R3911/R3996: watchdog thresholds/polls come only from
+          # repository variables; defaults and normalization live in
+          # watchdog-config-lib.sh. 0 disables the stop probes.
+          CI_IDLE_STOP_SECONDS: ${{ vars.CI_IDLE_STOP_SECONDS }}
+          CI_IDLE_POLL_SECONDS: ${{ vars.CI_IDLE_POLL_SECONDS }}
+          NO_PROGRESS_STOP_SECONDS: ${{ vars.NO_PROGRESS_STOP_SECONDS }}
+          NO_PROGRESS_POLL_SECONDS: ${{ vars.NO_PROGRESS_POLL_SECONDS }}
+          NO_OUTPUT_STOP_SECONDS: ${{ vars.NO_OUTPUT_STOP_SECONDS }}
+          NO_OUTPUT_POLL_SECONDS: ${{ vars.NO_OUTPUT_POLL_SECONDS }}
           EGRESS_BLACKLIST_ENABLED: "1"
           # R3154: same exit-scoped IPv6 prefix as the selection step, so a
           # hot switch does not bypass an exit the selector would have refused.

@@ -60,6 +60,12 @@ ck "future mtime is clamped to zero, never negative" \
 # --- input guards ------------------------------------------------------------
 ck "non-numeric threshold falls back to 900s" \
   "$(run "9o0" "$NOW" "$edge" | grep -q 'threshold=900s' && echo 0 || echo 1)"
+ck "NO_OUTPUT_STOP_SECONDS env is honored when threshold arg is empty" \
+  "$(NO_OUTPUT_STOP_SECONDS=120 bash "$CHECK" "" "$NOW" "$stale" 2>/dev/null | grep -q 'threshold=120s' && echo 0 || echo 1)"
+ck "invalid NO_OUTPUT_STOP_SECONDS env falls back to 900s" \
+  "$(NO_OUTPUT_STOP_SECONDS=oops bash "$CHECK" "" "$NOW" "$stale" 2>/dev/null | grep -q 'threshold=900s' && echo 0 || echo 1)"
+ck "empty threshold and unset env fall back to 900s" \
+  "$(env -u NO_OUTPUT_STOP_SECONDS bash "$CHECK" "" "$NOW" "$stale" 2>/dev/null | grep -q 'threshold=900s' && echo 0 || echo 1)"
 ck "non-numeric now falls back to the wall clock" \
   "$(bash "$CHECK" 900 "abc" "$stale" 2>/dev/null | grep -q '^stop no-output' && echo 0 || echo 1)"
 ck "missing argument list does not error out" \

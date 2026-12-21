@@ -21,11 +21,13 @@
 # Output: one line, either `ok <reason>` or `stop <reason>`.
 set -uo pipefail
 
-THRESHOLD="${1:-${NO_OUTPUT_STOP_SECONDS:-900}}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=watchdog-config-lib.sh
+. "$HERE/watchdog-config-lib.sh"
+THRESHOLD="$(watchdog_no_output_stop_seconds "${1:-${NO_OUTPUT_STOP_SECONDS:-}}")"
 NOW="${2:-$(date +%s)}"
 shift 2 2>/dev/null || true
 
-case "$THRESHOLD" in ''|*[!0-9]*) THRESHOLD=900 ;; esac
 case "$NOW" in ''|*[!0-9]*) NOW=$(date +%s) ;; esac
 
 newest=""

@@ -17,11 +17,13 @@
 # Output: one line, either `ok <reason>` or `stop <reason>`.
 set -uo pipefail
 
+HERE="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=watchdog-config-lib.sh
+. "$HERE/watchdog-config-lib.sh"
 DB="${1:-${OPENCODE_DB:-$HOME/.local/share/opencode/opencode.db}}"
-THRESHOLD="${2:-${NO_PROGRESS_STOP_SECONDS:-900}}"
+THRESHOLD="$(watchdog_no_progress_stop_seconds "${2:-${NO_PROGRESS_STOP_SECONDS:-}}")"
 NOW="${3:-$(date +%s)}"
 
-case "$THRESHOLD" in ''|*[!0-9]*) THRESHOLD=900 ;; esac
 case "$NOW" in ''|*[!0-9]*) NOW=$(date +%s) ;; esac
 
 [ -f "$DB" ] || { echo "ok missing-db"; exit 0; }

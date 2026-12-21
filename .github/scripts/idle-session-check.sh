@@ -21,13 +21,14 @@
 # Output: disabled | active [reason] | idle <elapsed> | stop <elapsed>
 set -uo pipefail
 
-STATE="${1:-}"
-THRESHOLD="${2:-${CI_IDLE_STOP_SECONDS:-300}}"
-NOW="${3:-$(date +%s)}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=watchdog-config-lib.sh
+. "$HERE/watchdog-config-lib.sh"
+STATE="${1:-}"
+THRESHOLD="$(watchdog_idle_stop_seconds "${2:-${CI_IDLE_STOP_SECONDS:-}}")"
+NOW="${3:-$(date +%s)}"
 PROBE="${IDLE_ACTIVE_CHECK:-$HERE/bot-sessions-active.sh}"
 
-case "$THRESHOLD" in ''|*[!0-9]*) THRESHOLD=300 ;; esac
 case "$NOW" in ''|*[!0-9]*) NOW=$(date +%s) ;; esac
 
 if [ "$THRESHOLD" -le 0 ] 2>/dev/null; then
