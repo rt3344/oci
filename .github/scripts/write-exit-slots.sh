@@ -40,13 +40,26 @@ case "$BASE_PORT" in ''|*[!0-9]*) BASE_PORT=8101 ;; esac
 QUOTA_BLOCKED_FILE="$EGRESS_STATE_DIR/quota-blocked.txt"
 # shellcheck source=egress-lib.sh
 . "$SCRIPT_DIR/egress-lib.sh"
-quota_blocked() { grep -Fxq "$1" "$QUOTA_BLOCKED_FILE" 2>/dev/null; }
+# R4009: load the run's quota list once instead of forking grep for every lane.
+declare -A QUOTA_BLOCKED=()
+if [ -r "$QUOTA_BLOCKED_FILE" ]; then
+  while IFS= read -r _qb_line || [ -n "$_qb_line" ]; do
+    [ -n "$_qb_line" ] && QUOTA_BLOCKED["$_qb_line"]=1
+  done < "$QUOTA_BLOCKED_FILE"
+fi
+unset _qb_line
+quota_blocked() { [ -n "${QUOTA_BLOCKED[$1]+x}" ]; }
 quota_blocked_slot() { # <upstream> <egress>
   local up="${1:-}" eg="${2:-}" key
   [ -n "$up" ] && quota_blocked "$up" && return 0
   [ -n "$eg" ] || return 1
   quota_blocked "$eg" && return 0
-  # IPv6 exits are aggregated to the same prefix as the blacklist (R3154).
+  # Plain IPv4 normalizes to itself, already checked above. Only IPv6 (and
+  # bracketed/zoned forms) need the prefix key normalization (R3154).
+  case "$eg" in
+    *:*|*\[*|*%*) ;;
+    *) return 1 ;;
+  esac
   key=$(egress_bl_egress_key "$eg" 2>/dev/null || true)
   [ -n "$key" ] && quota_blocked "$key"
 }
@@ -60,12 +73,36 @@ gateway_live() {
     | jq -e '.ok == true and .lane == 1' >/dev/null 2>&1
 }
 
+NOW=$(date +%s)
 fresh_marker() { # <path> <max-age-seconds>
-  local f="$1" max="$2" mt now
+  local f="$1" max="$2" mt
   [ -e "$f" ] || return 1
   mt=$(stat -c %Y "$f" 2>/dev/null) || return 1
-  now=$(date +%s)
-  [ $((now - mt)) -lt "$max" ]
+  [ $((NOW - mt)) -lt "$max" ]
+}
+
+# R4009: build the slot table with one jq pass instead of 2-3 jq forks per
+# lane; values come from trusted JSON fields and are escaped for JSON output.
+json_escape_var() { # <value> <dest-var>
+  local __s="$1" __ch __i __out=""
+  __s=${__s//\\/\\\\}
+  __s=${__s//\"/\\\"}
+  __s=${__s//$'\t'/\\t}
+  __s=${__s//$'\n'/\\n}
+  __s=${__s//$'\r'/\\r}
+  __s=${__s//$'\b'/\\b}
+  __s=${__s//$'\f'/\\f}
+  if [[ "$__s" == *[[:cntrl:]]* ]]; then
+    for ((__i = 0; __i < ${#__s}; __i++)); do
+      __ch="${__s:__i:1}"
+      if [[ "$__ch" == [[:cntrl:]] ]]; then
+        printf -v __ch '\\u%04x' "'$__ch"
+      fi
+      __out+="$__ch"
+    done
+    __s="$__out"
+  fi
+  printf -v "$2" '%s' "$__s"
 }
 
 GATEWAY_OK=0
@@ -75,17 +112,23 @@ mkdir -p "$STATE_DIR" 2>/dev/null || exit 1
 tmp="$SLOTS_FILE.tmp.$$"
 trap 'rm -f "$tmp"' EXIT
 
+canon_kind=unknown; canon_up=unknown; canon_egress=unknown; canon_direct=unknown
+if [ -s "$EGRESS_STATE_FILE" ]; then
+  { IFS= read -r canon_kind; IFS= read -r canon_up; IFS= read -r canon_egress; IFS= read -r canon_direct; } \
+    < <(jq -r '.kind // "unknown", .upstream // "unknown", .egress_ip // "unknown", .direct_ip // "unknown"' "$EGRESS_STATE_FILE" 2>/dev/null)
+  canon_kind="${canon_kind:-unknown}"
+  canon_up="${canon_up:-unknown}"
+  canon_egress="${canon_egress:-unknown}"
+  canon_direct="${canon_direct:-unknown}"
+fi
+
 {
-  jq -n \
-    --arg canon_kind "$(jq -r '.kind // "unknown"' "$EGRESS_STATE_FILE" 2>/dev/null || echo unknown)" \
-    --arg canon_up "$(jq -r '.upstream // "unknown"' "$EGRESS_STATE_FILE" 2>/dev/null || echo unknown)" \
-    --arg canon_egress "$(jq -r '.egress_ip // "unknown"' "$EGRESS_STATE_FILE" 2>/dev/null || echo unknown)" \
-    --arg canon_direct "$(jq -r '.direct_ip // "unknown"' "$EGRESS_STATE_FILE" 2>/dev/null || echo unknown)" \
-    '{
-       lane: 0, provider: "opencode", port: 8089,
-       available: true, kind: $canon_kind, upstream: $canon_up,
-       egress_ip: $canon_egress, direct_ip: $canon_direct
-     }'
+  json_escape_var "$canon_kind" _esc_kind
+  json_escape_var "$canon_up" _esc_up
+  json_escape_var "$canon_egress" _esc_egress
+  json_escape_var "$canon_direct" _esc_direct
+  printf '{"lane":0,"provider":"opencode","port":8089,"available":true,"kind":"%s","upstream":"%s","egress_ip":"%s","direct_ip":"%s"}\n' \
+    "$_esc_kind" "$_esc_up" "$_esc_egress" "$_esc_direct"
 
   lane=1
   while [ "$lane" -le "$EXTRA_LANES" ]; do
@@ -94,8 +137,14 @@ trap 'rm -f "$tmp"' EXIT
     slot_dir="$EGRESS_STATE_DIR/slots/$lane"
     slot_state="$slot_dir/exit-proxy.json"
     slot_up=""
-    [ -s "$slot_dir/upstream" ] && slot_up=$(head -n 1 "$slot_dir/upstream" 2>/dev/null || true)
-    slot_egress="$(jq -r '.egress_ip // ""' "$slot_state" 2>/dev/null || true)"
+    if [ -s "$slot_dir/upstream" ]; then
+      IFS= read -r slot_up < "$slot_dir/upstream" || true
+    fi
+    slot_kind=""; slot_egress=""; slot_direct=""
+    if [ -s "$slot_state" ]; then
+      { IFS= read -r slot_kind; IFS= read -r slot_egress; IFS= read -r slot_direct; } \
+        < <(jq -r '.kind // "", .egress_ip // "", .direct_ip // ""' "$slot_state" 2>/dev/null)
+    fi
     reason=""
     available=false
     if [ -n "$slot_up" ]; then
@@ -125,22 +174,17 @@ trap 'rm -f "$tmp"' EXIT
     else
       reason="not_provisioned"
     fi
-    jq -n \
-      --arg kind "$(jq -r '.kind // ""' "$slot_state" 2>/dev/null || true)" \
-      --arg up "$slot_up" \
-      --arg egress "$slot_egress" \
-      --arg direct "$(jq -r '.direct_ip // ""' "$slot_state" 2>/dev/null || true)" \
-      --arg provider "$provider" \
-      --arg reason "$reason" \
-      --argjson lane "$lane" \
-      --argjson port "$port" \
-      --argjson available "$available" \
-      '{
-         lane: $lane, provider: $provider, port: $port,
-         available: $available, kind: $kind, upstream: $up,
-         egress_ip: $egress, direct_ip: $direct
-       }
-       + (if $reason == "" then {} else {reason: $reason} end)'
+    json_escape_var "$slot_kind" _esc_kind
+    json_escape_var "$slot_up" _esc_up
+    json_escape_var "$slot_egress" _esc_egress
+    json_escape_var "$slot_direct" _esc_direct
+    if [ -n "$reason" ]; then
+      printf '{"lane":%s,"provider":"%s","port":%s,"available":%s,"kind":"%s","upstream":"%s","egress_ip":"%s","direct_ip":"%s","reason":"%s"}\n' \
+        "$lane" "$provider" "$port" "$available" "$_esc_kind" "$_esc_up" "$_esc_egress" "$_esc_direct" "$reason"
+    else
+      printf '{"lane":%s,"provider":"%s","port":%s,"available":%s,"kind":"%s","upstream":"%s","egress_ip":"%s","direct_ip":"%s"}\n' \
+        "$lane" "$provider" "$port" "$available" "$_esc_kind" "$_esc_up" "$_esc_egress" "$_esc_direct"
+    fi
     lane=$((lane + 1))
   done
 } | jq -s --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \

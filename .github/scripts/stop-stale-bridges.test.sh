@@ -71,6 +71,23 @@ time.sleep(30)
 PY
   chmod +x "$TD/$name"
 }
+# R4009: wait for the prctl-renamed process to appear instead of fixed sleeps.
+wait_name() { # wait_name <comm>
+  local i
+  for i in $(seq 1 100); do
+    pgrep -x "$1" >/dev/null 2>&1 && return 0
+    sleep 0.02
+  done
+  return 1
+}
+wait_marker() { # wait_marker <file>
+  local i
+  for i in $(seq 1 100); do
+    [ -e "$1" ] && return 0
+    sleep 0.02
+  done
+  return 1
+}
 make_fake ssb-test-main
 make_fake ssb-test-pty
 "$TD/ssb-test-main" &
@@ -78,7 +95,8 @@ p1=$!
 "$TD/ssb-test-pty" &
 p2=$!
 PIDS="$p1 $p2"
-sleep 0.5
+wait_name ssb-test-main
+wait_name ssb-test-pty
 
 dry="$(STOP_STALE_BRIDGES_NAMES='ssb-test-main ssb-test-pty' STOP_STALE_BRIDGES_DRY_RUN=1 bash "$SCRIPT")"
 ck "dry run reports both fake bridges" \
@@ -109,7 +127,7 @@ mkdir -p "$ENV_SYNC_DIR.lock"
 "$TD/ssb-test-main" &
 p3=$!
 PIDS="$PIDS $p3"
-sleep 0.5
+wait_name ssb-test-main
 out="$(STOP_STALE_BRIDGES_NAMES='ssb-test-main' STOP_STALE_BRIDGES_GRACE=0 \
        STOP_STALE_BRIDGES_ENV_SYNC_GRACE=0 bash "$SCRIPT")"
 ck "orphaned env-sync lock is removed" \
@@ -119,34 +137,55 @@ ck "orphaned env-sync lock is removed" \
 wait "$p3" 2>/dev/null || true
 
 # The child may still be in its pre-lock squash check. Waiting only when the
-# lock exists would let that push land after the run-end push.
-printf '#!/usr/bin/env bash\nsleep 2\n' >"$TD/env-sync.sh"
+# lock exists would let that push land after the run-end push. Keep the fake
+# child alive until the script is observed waiting, then release it, so the
+# assertion is deterministic instead of racing a fixed sleep.
+rm -f "$TD/env-sync-started" "$TD/env-sync-release" "$TD/prelock.out"
+printf '#!/usr/bin/env bash\ntouch "%s"\nwhile [ ! -f "%s" ]; do sleep 0.02; done\n' \
+  "$TD/env-sync-started" "$TD/env-sync-release" >"$TD/env-sync.sh"
 bash "$TD/env-sync.sh" &
 psync_wait=$!
 PIDS="$PIDS $psync_wait"
 "$TD/ssb-test-main" &
 p5=$!
 PIDS="$PIDS $p5"
-sleep 0.3
-out="$(STOP_STALE_BRIDGES_NAMES='ssb-test-main' STOP_STALE_BRIDGES_GRACE=0 \
-       STOP_STALE_BRIDGES_ENV_SYNC_GRACE=10 bash "$SCRIPT" 2>&1)"
+wait_marker "$TD/env-sync-started"
+wait_name ssb-test-main
+STOP_STALE_BRIDGES_NAMES='ssb-test-main' STOP_STALE_BRIDGES_GRACE=0 \
+  STOP_STALE_BRIDGES_ENV_SYNC_GRACE=10 bash "$SCRIPT" >"$TD/prelock.out" 2>&1 &
+stop_pid=$!
+PIDS="$PIDS $stop_pid"
+saw_wait=0
+for _ in $(seq 1 250); do
+  grep -Fq 'waiting up to 10s' "$TD/prelock.out" 2>/dev/null && { saw_wait=1; break; }
+  sleep 0.02
+done
+still_waiting=0
+kill -0 "$stop_pid" 2>/dev/null && still_waiting=1
+touch "$TD/env-sync-release"
+wait "$stop_pid" 2>/dev/null || true
+out=$(cat "$TD/prelock.out" 2>/dev/null || true)
 ck "pre-lock env-sync is awaited, not overlapped" \
-  "$(printf '%s\n' "$out" | grep -Fq 'waiting up to 10s' \
+  "$([ "$saw_wait" = 1 ] && [ "$still_waiting" = 1 ] \
+     && printf '%s\n' "$out" | grep -Fq 'waiting up to 10s' \
      && ! printf '%s\n' "$out" | grep -Fq 'still running' \
+     && printf '%s\n' "$out" | grep -Fq '[stale-bridge] done' \
      && echo 1 || echo 0)"
 wait "$psync_wait" 2>/dev/null || true
 wait "$p5" 2>/dev/null || true
 
 # A live push still owns its lock: removing it would let two syncs overlap.
 mkdir -p "$ENV_SYNC_DIR.lock"
-printf '#!/usr/bin/env bash\nsleep 30\n' >"$TD/env-sync.sh"
+rm -f "$TD/env-sync-started"
+printf '#!/usr/bin/env bash\ntouch "%s"\nsleep 30\n' "$TD/env-sync-started" >"$TD/env-sync.sh"
 bash "$TD/env-sync.sh" &
 psync=$!
 PIDS="$PIDS $psync"
 "$TD/ssb-test-main" &
 p4=$!
 PIDS="$PIDS $p4"
-sleep 0.5
+wait_marker "$TD/env-sync-started"
+wait_name ssb-test-main
 out="$(STOP_STALE_BRIDGES_NAMES='ssb-test-main' STOP_STALE_BRIDGES_GRACE=0 \
        STOP_STALE_BRIDGES_ENV_SYNC_GRACE=0 bash "$SCRIPT" 2>&1)"
 ck "lock held by a live env-sync is left alone" \

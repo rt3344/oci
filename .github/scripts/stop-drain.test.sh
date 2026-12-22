@@ -97,6 +97,21 @@ ck "only tg-chats* files are read" "$([ "$(pending)" = 1 ] && echo 0 || echo 1)"
 mkdir -p "$TD/bin"
 printf '#!/bin/sh\nsleep 60\n' > "$TD/bin/jq"
 chmod +x "$TD/bin/jq"
+# R4009: keep the production 5s bound observable without sleeping 5 real
+# seconds. The shim records the requested timeout (must be 5) and shortens only
+# the wall wait for the deliberately hung fake jq; every other timeout call
+# passes through unchanged.
+REAL_TIMEOUT="$(command -v timeout)"
+cat > "$TD/bin/timeout" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$1" >> "$TD/timeout.log"
+case "\$1" in
+  5) shift; exec "$REAL_TIMEOUT" 0.2 "\$@" ;;
+  *) exec "$REAL_TIMEOUT" "\$@" ;;
+esac
+EOF
+chmod +x "$TD/bin/timeout"
+: > "$TD/timeout.log"
 fixture
 fx_tg_chat "$HOME/.config/opencode" - "$Q2"
 start=$(date +%s)
@@ -104,6 +119,8 @@ hung=$(PATH="$TD/bin:$PATH" timeout 10 bash -c '. "$1"; bridge_outbound_pending'
 elapsed=$(( $(date +%s) - start ))
 ck "a wedged jq is bounded (got=${hung:-empty}, ${elapsed}s)" \
   "$([ "${hung:-x}" = 0 ] && [ "$elapsed" -lt 8 ] && echo 0 || echo 1)"
+ck "the wedged jq bound requests the production 5s timeout" \
+  "$(grep -qx '5' "$TD/timeout.log" && echo 0 || echo 1)"
 
 # R3848: the stop marker is written before log/drain. If `log` wedges, the
 # supervisor still sees STOP_FILE and can end the frozen round.
@@ -119,7 +136,8 @@ mkfifo "$TD/hang.fifo"
   stop_run_no_progress "unit-test"
 ) >/dev/null 2>&1 &
 stopper=$!
-sleep 0.5
+# Poll for the marker instead of a fixed 0.5s wait; the wedged log never returns.
+for _ in $(seq 1 50); do [ -s "$STOP_FILE" ] && break; sleep 0.02; done
 ck "the STOP marker lands before a wedged log" \
   "$([ -s "$STOP_FILE" ] && echo 0 || echo 1)"
 kill -KILL "$stopper" 2>/dev/null || true

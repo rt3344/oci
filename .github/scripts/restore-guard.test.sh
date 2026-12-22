@@ -25,15 +25,47 @@ ck() {
   fi
 }
 
+# R4009: the snapshot modules use isolated temp dirs; launch them together so
+# the heavy end-to-end suite overlaps with the other independent modules while
+# each module keeps its normal unittest -v output/isolation.
+PY_TMP="$(mktemp -d "${TMPDIR:-/tmp}/restore-guard-py.XXXXXX")"
+trap 'rm -rf "$PY_TMP"' EXIT
+PY_NAMES=()
+PY_PIDS=()
 run_py() {
   local name="$1"; shift
   checks=$((checks + 1))
-  if ( cd "$HERE" && PYTHONPATH="$HERE" python3 -m unittest -v "$@" ); then
-    echo "PASS  $name"
-  else
-    echo "FAIL  $name"
-    fail=1
-  fi
+  local idx="${#PY_NAMES[@]}" state
+  state="$PY_TMP/state-$idx"
+  mkdir -p "$state"
+  PY_NAMES+=("$name")
+  case "$1" in
+    snapshot.tests.test_snapshot|snapshot.tests.test_targets_index)
+      # R4009: independent methods run one subprocess per test so the heavy
+      # suites use all runner cores while keeping unittest -v output/isolation.
+      ( cd "$HERE" && PYTHONPATH="$HERE" SNAPSHOT_STATE_DIR="$state" \
+        python3 snapshot/tests/run_parallel.py "$@" ) > "$PY_TMP/out-$idx" 2>&1 &
+      ;;
+    *)
+      ( cd "$HERE" && PYTHONPATH="$HERE" SNAPSHOT_STATE_DIR="$state" \
+        python3 -m unittest -v "$@" ) > "$PY_TMP/out-$idx" 2>&1 &
+      ;;
+  esac
+  PY_PIDS[$idx]=$!
+}
+wait_py() {
+  local idx name rc
+  for idx in "${!PY_NAMES[@]}"; do
+    name="${PY_NAMES[$idx]}"
+    if wait "${PY_PIDS[$idx]}"; then rc=0; else rc=$?; fi
+    cat "$PY_TMP/out-$idx"
+    if [ "$rc" -eq 0 ]; then
+      echo "PASS  $name"
+    else
+      echo "FAIL  $name"
+      fail=1
+    fi
+  done
 }
 
 # Behavioural guards (offline).
@@ -592,5 +624,6 @@ done
 ck "python modules compile" \
   "$(cd "$HERE" && python3 -m py_compile snapshot/*.py snapshotctl.py >/dev/null 2>&1 && echo 1 || echo 0)"
 
+wait_py
 echo "restore-guard: ${checks} checks, $([ "$fail" = 0 ] && echo PASS || echo FAIL)"
 exit "$fail"

@@ -63,7 +63,32 @@ set +eu
 # R2668 follow-up: Actions logs are world-readable. Never echo a complete
 # session id; keep the same 8-character prefix used by run-opencode.sh.
 redact_sid() {
-  printf '%s' "$1" | sed -E 's/^(ses_[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+$/\1…/'
+  if [[ "$1" =~ ^(ses_[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+$ ]]; then
+    printf '%s…' "${BASH_REMATCH[1]}"
+  else
+    printf '%s' "$1"
+  fi
+}
+json_escape_var() { # <value> <dest-var>
+  local __s="$1" __ch __i __out=""
+  __s=${__s//\\/\\\\}
+  __s=${__s//\"/\\\"}
+  __s=${__s//$'\t'/\\t}
+  __s=${__s//$'\n'/\\n}
+  __s=${__s//$'\r'/\\r}
+  __s=${__s//$'\b'/\\b}
+  __s=${__s//$'\f'/\\f}
+  if [[ "$__s" == *[[:cntrl:]]* ]]; then
+    for ((__i = 0; __i < ${#__s}; __i++)); do
+      __ch="${__s:__i:1}"
+      if [[ "$__ch" == [[:cntrl:]] ]]; then
+        printf -v __ch '\\u%04x' "'$__ch"
+      fi
+      __out+="$__ch"
+    done
+    __s="$__out"
+  fi
+  printf -v "$2" '%s' "$__s"
 }
 
 REASON="${1:-429-streak-1}"
@@ -95,6 +120,7 @@ case "$SEED_DOA_WINDOW_MS" in ''|*[!0-9]*) SEED_DOA_WINDOW_MS=600000 ;; esac
 # R2780: reuse the exact "can the bridge consume this request now?" gate so a
 # stopped/halted/offline Bot cannot monopolize the one request per round.
 _RO_PENDING="$(dirname "$0")/rollover-pending.sh"
+ROLLOVER_PENDING_CACHE=1
 [ -f "$_RO_PENDING" ] && . "$_RO_PENDING" 2>/dev/null || true
 [ -d "$CFG" ] || { echo "rollover: no $CFG; skip"; echo "rollover_triggered=0"; exit 0; }
 if ! mkdir -p "$DIR" 2>/dev/null; then
@@ -112,20 +138,31 @@ RUN="${GITHUB_RUN_ID:-}"
 SIDS=$(
   for st in "$CFG"/tg-chats.json "$CFG"/tg-chats-*.json; do
     [ -f "$st" ] || continue
+    st_mode=""; st_off=0; st_front=""; st_pinned=""
+    {
+      IFS= read -r st_mode || true
+      IFS= read -r st_off || true
+      IFS= read -r st_front || true
+      IFS= read -r st_pinned || true
+    } < <(jq -r '
+      (.sessionMode // ""),
+      (if .rollover429 == false then "1" else "0" end),
+      (.front // ""),
+      (.pinned // "")
+    ' "$st" 2>/dev/null)
     # R3085（D9）：unbound Bot 的 front/pinned 只是历史记录，不参与换会话。
-    if [ "$(jq -r '.sessionMode // empty' "$st" 2>/dev/null || true)" = "unbound" ]; then
-      echo "rollover: skip $(basename "$st") (sessionMode=unbound)" >&2
+    if [ "$st_mode" = "unbound" ]; then
+      echo "rollover: skip ${st##*/} (sessionMode=unbound)" >&2
       continue
     fi
     # R2650: the per-Bot toggle lives in that Bot's state file (missing = on).
     # A Bot turned off via the TG menu must not get a switch request at all.
-    # NB: do NOT use jq's `//` here — `false // true` is true in jq.
-    if [ "$(jq -r '.rollover429' "$st" 2>/dev/null || true)" = "false" ]; then
-      echo "rollover: skip $(basename "$st") (rollover429=false)" >&2
+    if [ "$st_off" = "1" ]; then
+      echo "rollover: skip ${st##*/} (rollover429=false)" >&2
       continue
     fi
-    sid=$(jq -r '.front // empty' "$st" 2>/dev/null || true)
-    case "$sid" in ses_*) ;; *) sid=$(jq -r '.pinned // empty' "$st" 2>/dev/null || true) ;; esac
+    sid="$st_front"
+    case "$sid" in ses_*) ;; *) sid="$st_pinned" ;; esac
     # R2651: only the exact session-id shape may become a filename. A corrupt
     # or forged `front` containing `/` or `..` would otherwise make the write
     # land outside the request directory.
@@ -134,7 +171,7 @@ SIDS=$(
       *) continue ;;
     esac
     case "$sid" in
-      *[!A-Za-z0-9_-]*) echo "rollover: skip unsafe session id $(printf '%s' "$sid" | cut -c1-8)…" >&2 ;;
+      *[!A-Za-z0-9_-]*) echo "rollover: skip unsafe session id ${sid:0:8}…" >&2 ;;
       *) printf '%s\n' "$sid" ;;
     esac
   done | awk 'NF && !seen[$0]++'
@@ -173,7 +210,7 @@ ONLY_SID=""
 if [ "${ROLLOVER_ONLY_SID+x}" = "x" ]; then
   ONLY_SET=1
   ONLY_SID="$ROLLOVER_ONLY_SID"
-  if printf '%s' "$ONLY_SID" | grep -Eq '^ses_[A-Za-z0-9_-]+$'; then
+  if [[ "$ONLY_SID" =~ ^ses_[A-Za-z0-9_-]+$ ]]; then
     ONLY_VALID=1
   else
     echo "rollover: invalid ROLLOVER_ONLY_SID; selecting no candidate" >&2
@@ -182,92 +219,88 @@ fi
 
 # Rebuild from the current bound set only: a session without 429 evidence in
 # THIS run gets no entry (streak broken), regardless of older evidence.
-NEW=$(jq -cn --argjson ts "$TS" --arg run "$RUN" '{updatedAt:$ts,run:$run,sessions:{}}')
-while IFS= read -r sid; do
-  [ -n "$sid" ] || continue
-  # Evidence is fresh only when it was written by the current workflow run.
-  EV=$(jq -c --arg sid "$sid" --arg run "$RUN" \
-    '.sessions[$sid]? // empty | select((.run // "") == $run)' "$EVIDENCE" 2>/dev/null || true)
-  if [ -n "$EV" ]; then
-    EV_FIRST=$(printf '%s' "$EV" | jq -r '.first429At // 0' 2>/dev/null || echo 0)
-    EV_LAST=$(printf '%s' "$EV" | jq -r '.last429At // 0' 2>/dev/null || echo 0)
-    # R2915: auto-continue counts consecutive 429s per session. Within one hot
-    # switch CI run this is the only per-session count that advances; the global
-    # CI_429_STREAK is evaluated after the run and may still be 0.
-    EV_STREAK=$(printf '%s' "$EV" | jq -r '.streak // 0' 2>/dev/null || echo 0)
-    EV_USER=$(printf '%s' "$EV" | jq -r '.userInitiated == true' 2>/dev/null || echo false)
-    # R2893: a rollover/CI-recovery prompt is not a real user turn, but its 429
-    # is the work currently in flight. Persist it so the request may bypass a
-    # stopped Bot's loop gate (halt still wins).
-    EV_CONT=$(printf '%s' "$EV" | jq -r '.continuation == true' 2>/dev/null || echo false)
-    # R2797: distinguish "explicitly synthetic" (false) from legacy evidence
-    # that predates R2795 and has no userInitiated field at all.
-    EV_USER_KNOWN=$(printf '%s' "$EV" | jq -r 'has("userInitiated")' 2>/dev/null || echo false)
-    # R3142: the plugin writes continuation on every fresh evidence entry. An
-    # explicit false is authoritative (a healthy turn started a new quota
-    # sequence); only legacy evidence without the field may inherit PREV.
-    EV_CONT_KNOWN=$(printf '%s' "$EV" | jq -r 'has("continuation")' 2>/dev/null || echo false)
-    # R2914: the same session produced a healthy turn after its latest 429 ->
-    # the quota sequence is over for it; never spend a switch on it.
-    EV_HEALTHY=$(printf '%s' "$EV" | jq -r '.healthyAt // 0' 2>/dev/null || echo 0)
-    case "$EV_FIRST" in ''|*[!0-9]*) EV_FIRST=0 ;; esac
-    case "$EV_LAST" in ''|*[!0-9]*) EV_LAST=0 ;; esac
-    case "$EV_HEALTHY" in ''|*[!0-9]*) EV_HEALTHY=0 ;; esac
-    case "$EV_STREAK" in ''|*[!0-9]*) EV_STREAK=0 ;; esac
-    if [ "$EV_LAST" -gt 0 ] && [ "$EV_HEALTHY" -ge "$EV_LAST" ]; then
-      UPDATED=$(printf '%s' "$NEW" | jq -c --arg sid "$sid" 'del(.sessions[$sid])' 2>/dev/null)
-      [ -n "$UPDATED" ] && NEW="$UPDATED"
-      echo "rollover: skip $(redact_sid "$sid") (healthy turn after its latest 429; no switch needed)" >&2
-    else
-      UPDATED=$(printf '%s' "$NEW" | jq -c --argjson prev "$PREV" --arg sid "$sid" --argjson first "$EV_FIRST" --argjson last "$EV_LAST" --argjson evstreak "$EV_STREAK" --argjson user "$EV_USER" --argjson cont "$EV_CONT" --argjson known "$EV_USER_KNOWN" --argjson contknown "$EV_CONT_KNOWN" --arg run "$RUN" '
-        (($prev.sessions // {})[$sid] // {}) as $p
-        | .sessions[$sid] = {
-            # R2915: the plugin records the authoritative consecutive count, so
-            # never advance it just because the writer runs twice in one run
-            # (hot switch + round end). For legacy evidence without `streak`,
-            # count a new last429At once and otherwise keep the previous count.
-            streak:
-              (if $evstreak > 0 then $evstreak
-               elif $last > ($p.last429At // 0) then ([ ($p.streak // 0) + 1, 1 ] | max)
-               else ([ ($p.streak // 0), 1 ] | max)
-               end),
-            streakKnown: ($evstreak > 0 or ($p.streakKnown // false)),
-            # R3162（D9）：健康回合后插件已把 first429At 重置为新序列；写入器
-            # 不能再和上一序列的 PREV 取 min。证据的首个 429 晚于 PREV 的最后
-            # 一个 429，只可能是新序列，必须直接采用；否则多活跃会话按
-            # first429At 排序会选错会话（选到已恢复的那个），请求里的
-            # first429At 也会污染通知去重与 seed 首回合窗口。
-            first429At:
-              (if $first > ($p.last429At // 0) then $first
-               else ([ ($p.first429At // 0), $first ] | map(select(. > 0)) | min // 0)
-               end),
-            last429At: ([ ($p.last429At // 0), $last ] | map(select(. > 0)) | max // 0),
-            # R3142: fresh evidence with explicit identity fields is the
-            # authority. R3112 resets userInitiated/continuation when a healthy
-            # turn ends the previous quota sequence; OR-ing PREV here resurrected
-            # the old sequence and let a synthetic 429 bypass /loop stop. Keep
-            # the OR only for legacy evidence that predates these fields.
-            userInitiated: (if $known then $user else (($p.userInitiated // false) or $user) end),
-            continuation: (if $contknown then $cont else (($p.continuation // false) or $cont) end),
-            userInitiatedKnown: (($p.userInitiatedKnown // false) or $known),
-            deferred: (($p.deferred // false) == true),
-            deferredAt: ($p.deferredAt // 0),
-            # R3955: idempotence marker for the exact (run, first429At)
-            # evidence that already produced a request. Keep it across
-            # rebuilds; a new quota sequence starts clean.
-            requestedRun:
-              (if $first > ($p.last429At // 0) then "" else ($p.requestedRun // "") end),
-            requestedFirst429At:
-              (if $first > ($p.last429At // 0) then 0 else ($p.requestedFirst429At // 0) end),
-            sourceRun: $run
-          }' 2>/dev/null)
-      [ -n "$UPDATED" ] && NEW="$UPDATED"
-    fi
-  else
-    UPDATED=$(printf '%s' "$NEW" | jq -c --arg sid "$sid" 'del(.sessions[$sid])' 2>/dev/null)
-    [ -n "$UPDATED" ] && NEW="$UPDATED"
-  fi
-done <<< "$SIDS"
+json_escape_var "$RUN" _run_esc
+NEW="{\"updatedAt\":$TS,\"run\":\"$_run_esc\",\"sessions\":{}}"
+_NEW_RAW=$(jq -crn \
+  --argjson ts "$TS" --arg run "$RUN" --arg sids "$SIDS" \
+  --argjson prev "$PREV" --argjson ev "$EVID_JSON" '
+  def uint:
+    if type == "number" then (if . >= 0 and floor == . then . else 0 end)
+    elif type == "string" and test("^[0-9]+$") then tonumber
+    else 0 end;
+  def redact:
+    if test("^ses_[A-Za-z0-9_-]{4}[A-Za-z0-9_-]+$") then .[0:8] + "…" else . end;
+  ($sids | split("\n") | map(select(length > 0))) as $bound
+  | ($prev.sessions // {} | if type == "object" then . else {} end) as $ps
+  | ($ev.sessions // {} | if type == "object" then . else {} end) as $es
+  | reduce $bound[] as $sid ({state:{updatedAt:$ts,run:$run,sessions:{}},warn:[]};
+      (if ($es[$sid]? | type) == "object" and (($es[$sid].run // "") == $run)
+       then $es[$sid] else null end) as $e
+      | if $e == null then .
+        else
+          (($e.first429At // 0) | uint) as $first
+          | (($e.last429At // 0) | uint) as $last
+          | (($e.streak // 0) | uint) as $evstreak
+          | ($e.userInitiated == true) as $user
+          | ($e.continuation == true) as $cont
+          | ($e | has("userInitiated")) as $known
+          # R3142: EV_USER_KNOWN / EV_CONT_KNOWN track explicit evidence
+          # fields; legacy entries without them keep the PREV fallback.
+          | ($e | has("continuation")) as $contknown
+          | (($e.healthyAt // 0) | uint) as $healthy
+          | if $last > 0 and $healthy >= $last then
+              .warn += ["rollover: skip \($sid | redact) (healthy turn after its latest 429; no switch needed)"]
+            else
+              (($ps[$sid] // {}) | if type == "object" then . else {} end) as $p
+              | .state.sessions[$sid] = {
+                  # R2915: the plugin records the authoritative consecutive count, so
+                  # never advance it just because the writer runs twice in one run
+                  # (hot switch + round end). For legacy evidence without `streak`,
+                  # count a new last429At once and otherwise keep the previous count.
+                  streak:
+                    (if $evstreak > 0 then $evstreak
+                     elif $last > ($p.last429At // 0) then ([ ($p.streak // 0) + 1, 1 ] | max)
+                     else ([ ($p.streak // 0), 1 ] | max)
+                     end),
+                  streakKnown: ($evstreak > 0 or ($p.streakKnown // false)),
+                  # R3162（D9）：健康回合后插件已把 first429At 重置为新序列；写入器
+                  # 不能再和上一序列的 PREV 取 min。证据的首个 429 晚于 PREV 的最后
+                  # 一个 429，只可能是新序列，必须直接采用；否则多活跃会话按
+                  # first429At 排序会选错会话（选到已恢复的那个），请求里的
+                  # first429At 也会污染通知去重与 seed 首回合窗口。
+                  first429At:
+                    (if $first > ($p.last429At // 0) then $first
+                     else ([ ($p.first429At // 0), $first ] | map(select(. > 0)) | min // 0)
+                     end),
+                  last429At: ([ ($p.last429At // 0), $last ] | map(select(. > 0)) | max // 0),
+                  # R3142: fresh evidence with explicit identity fields is the
+                  # authority. R3112 resets userInitiated/continuation when a healthy
+                  # turn ends the previous quota sequence; OR-ing PREV here resurrected
+                  # the old sequence and let a synthetic 429 bypass /loop stop. Keep
+                  # the OR only for legacy evidence that predates these fields.
+                  userInitiated: (if $known then $user else (($p.userInitiated // false) or $user) end),
+                  continuation: (if $contknown then $cont else (($p.continuation // false) or $cont) end),
+                  userInitiatedKnown: (($p.userInitiatedKnown // false) or $known),
+                  deferred: (($p.deferred // false) == true),
+                  deferredAt: ($p.deferredAt // 0),
+                  # R3955: idempotence marker for the exact (run, first429At)
+                  # evidence that already produced a request. Keep it across
+                  # rebuilds; a new quota sequence starts clean.
+                  requestedRun:
+                    (if $first > ($p.last429At // 0) then "" else ($p.requestedRun // "") end),
+                  requestedFirst429At:
+                    (if $first > ($p.last429At // 0) then 0 else ($p.requestedFirst429At // 0) end),
+                  sourceRun: $run
+                }
+            end
+      end)
+  | (.warn[]), .state
+' 2>/dev/null || true)
+NEW="${_NEW_RAW##*$'\n'}"
+if [ -n "$_NEW_RAW" ] && [ "$_NEW_RAW" != "$NEW" ]; then
+  printf '%s\n' "${_NEW_RAW%$'\n'*}" >&2
+fi
+[ -n "$NEW" ] || NEW="{\"updatedAt\":$TS,\"run\":\"$_run_esc\",\"sessions\":{}}"
 
 # R2914: promote the leftovers of an earlier multi-session round even when this
 # run produced no fresh 429 evidence for them (typically the Bot was stopped).
@@ -363,7 +396,7 @@ fi
 # old behavior: it may still switch. A real-user 429 (user=true) always may.
 if [ -d "$SEED_DIR" ] && [ "$CANDIDATE_N" -gt 0 ]; then
   _NOW_MS=$(date +%s%3N)
-  _FILTERED='[]'
+  _FILTERED_TSV=""
   while IFS=$'\t' read -r _sid _first _user _known _cont _defer; do
     [ -n "$_sid" ] || continue
     _skip=0
@@ -373,9 +406,12 @@ if [ -d "$SEED_DIR" ] && [ "$CANDIDATE_N" -gt 0 ]; then
         if [ "$_known" = "true" ] && [ "$_user" != "true" ]; then
           _seed="$SEED_DIR/$_sid.json"
           if [ -s "$_seed" ]; then
-            _seed_at=$(jq -r '.at // 0' "$_seed" 2>/dev/null || echo 0)
+            _seed_at=0; _seed_attempts=0
+            {
+              IFS= read -r _seed_at || true
+              IFS= read -r _seed_attempts || true
+            } < <(jq -r '(.at // 0), (.attempts // 0)' "$_seed" 2>/dev/null)
             case "$_seed_at" in ''|*[!0-9]*) _seed_at=0 ;; esac
-            _seed_attempts=$(jq -r '.attempts // 0' "$_seed" 2>/dev/null || echo 0)
             case "$_seed_attempts" in ''|*[!0-9]*) _seed_attempts=0 ;; esac
             case "$_first" in ''|*[!0-9]*) _first=0 ;; esac
             # R2814: only an **unconsumed** seed whose first 429 happened in the
@@ -397,12 +433,14 @@ if [ -d "$SEED_DIR" ] && [ "$CANDIDATE_N" -gt 0 ]; then
       echo "rollover: skip $(redact_sid "$_sid") (synthetic 429 on rollover successor's first turn; resume-once owns the one-shot retry)" >&2
       continue
     fi
-    _FILTERED=$(printf '%s' "$_FILTERED" | jq -c \
-      --arg sid "$_sid" --argjson first "$_first" --argjson user "$_user" --argjson cont "$_cont" --argjson known "$_known" --argjson defer "$_defer" \
-      '. + [{sid:$sid,first:$first,user:$user,continuation:$cont,userKnown:$known,deferred:$defer}]' 2>/dev/null) \
-      || _FILTERED='[]'
+    _FILTERED_TSV="${_FILTERED_TSV}${_sid}"$'\t'"${_first}"$'\t'"${_user}"$'\t'"${_known}"$'\t'"${_cont}"$'\t'"${_defer}"$'\n'
   done <<< "$(printf '%s' "$CANDIDATES" | jq -r '.[] | [.sid, (.first|tostring), (.user|tostring), (.userKnown|tostring), (.continuation|tostring), (.deferred|tostring)] | @tsv' 2>/dev/null)"
-  CANDIDATES="$_FILTERED"
+  CANDIDATES=$(printf '%s' "$_FILTERED_TSV" | jq -Rsc '
+    split("\n") | map(select(length > 0) | split("\t") as $f
+      | {sid:$f[0], first:(($f[1] // "0") | tonumber? // 0),
+         user:($f[2] == "true"), continuation:($f[4] == "true"),
+         userKnown:($f[3] == "true"), deferred:($f[5] == "true")})' 2>/dev/null || true)
+  [ -n "$CANDIDATES" ] || CANDIDATES='[]'
   CANDIDATE_N=$(printf '%s' "$CANDIDATES" | jq -r 'length' 2>/dev/null || echo 0)
   case "$CANDIDATE_N" in ''|*[!0-9]*) CANDIDATE_N=0 ;; esac
 fi
@@ -415,6 +453,7 @@ fi
 # resumes.
 CANDIDATES_ACTIONABLE='[]'
 if declare -F rollover_sid_actionable >/dev/null 2>&1; then
+  _ACT_TSV=""
   while IFS=$'\t' read -r _sid _first _user _cont _defer; do
     [ -n "$_sid" ] || continue
     case "$_first" in ''|*[!0-9]*) _first=0 ;; esac
@@ -422,12 +461,15 @@ if declare -F rollover_sid_actionable >/dev/null 2>&1; then
     [ "$_cont" = "true" ] || _cont=false
     [ "$_defer" = "true" ] || _defer=false
     if rollover_sid_actionable "$_sid" false "$_user" "$_cont"; then
-      CANDIDATES_ACTIONABLE=$(printf '%s' "$CANDIDATES_ACTIONABLE" | jq -c \
-        --arg sid "$_sid" --argjson first "$_first" --argjson user "$_user" --argjson cont "$_cont" --argjson defer "$_defer" \
-        '. + [{sid:$sid,first:$first,user:$user,continuation:$cont,deferred:$defer}]' 2>/dev/null) \
-        || CANDIDATES_ACTIONABLE='[]'
+      _ACT_TSV="${_ACT_TSV}${_sid}"$'\t'"${_first}"$'\t'"${_user}"$'\t'"${_cont}"$'\t'"${_defer}"$'\n'
     fi
   done <<< "$(printf '%s' "$CANDIDATES" | jq -r '.[] | [.sid, (.first|tostring), (.user|tostring), (.continuation|tostring), (.deferred|tostring)] | @tsv' 2>/dev/null)"
+  CANDIDATES_ACTIONABLE=$(printf '%s' "$_ACT_TSV" | jq -Rsc '
+    split("\n") | map(select(length > 0) | split("\t") as $f
+      | {sid:$f[0], first:(($f[1] // "0") | tonumber? // 0),
+         user:($f[2] == "true"), continuation:($f[3] == "true"),
+         deferred:($f[4] == "true")})' 2>/dev/null || true)
+  [ -n "$CANDIDATES_ACTIONABLE" ] || CANDIDATES_ACTIONABLE='[]'
 else
   # Older/partial checkout without rollover-pending.sh: preserve the legacy
   # behavior (treat every candidate as actionable) instead of marking all as
@@ -525,9 +567,14 @@ if [ "$POOL_N" -ge 1 ]; then
     [ -n "$CHOSEN" ] && echo "rollover: ${ACTIVE_EXIT} active sessions on this exit (${POOL_EXIT_N} candidates); first 429 switches that session + IP (next round)"
   else
     MODE=single
-    POOL_STREAK=$(printf '%s' "$NEW" | jq -r --arg sid "$POOL_SID" '.sessions[$sid].streak // 0' 2>/dev/null || echo 0)
+    POOL_STREAK=0; POOL_KNOWN=false
+    {
+      IFS= read -r POOL_STREAK || true
+      IFS= read -r POOL_KNOWN || true
+    } < <(printf '%s' "$NEW" | jq -r --arg sid "$POOL_SID" \
+      '(.sessions[$sid].streak // 0), (.sessions[$sid].streakKnown // false)' 2>/dev/null)
     case "$POOL_STREAK" in ''|*[!0-9]*) POOL_STREAK=0 ;; esac
-    POOL_KNOWN=$(printf '%s' "$NEW" | jq -r --arg sid "$POOL_SID" '.sessions[$sid].streakKnown // false' 2>/dev/null || echo false)
+    [ "$POOL_KNOWN" = "true" ] || POOL_KNOWN=false
     # R2915 (operator: "第一次429：换IP；直接第二次429：换ip+会话"):
     # a lone session only switches on its SECOND consecutive 429. The first 429
     # is already handled by the workflow's egress rotation (relay or hot switch).
@@ -605,24 +652,32 @@ fi
 # candidate stays visible in rollover_candidates so a healthy round does not
 # mistake the already-queued request for stale evidence and delete it.
 REQUESTED_ALREADY=0
+CHOSEN_USER=false
+CHOSEN_CONT=false
+CHOSEN_FIRST=0
 if [ -n "$CHOSEN" ]; then
-  REQUESTED_ALREADY=$(printf '%s' "$NEW" | jq -r --arg sid "$CHOSEN" --arg run "$RUN" '
+  {
+    IFS= read -r REQUESTED_ALREADY || true
+    IFS= read -r CHOSEN_USER || true
+    IFS= read -r CHOSEN_CONT || true
+    IFS= read -r CHOSEN_FIRST || true
+  } < <(printf '%s' "$NEW" | jq -r --arg sid "$CHOSEN" --arg run "$RUN" '
     (.sessions[$sid] // {}) as $s
-    | if (($s.requestedRun // "") == $run)
-         and (($s.requestedFirst429At // 0) > 0)
-         and (($s.requestedFirst429At // 0) == ($s.first429At // 0))
-      then 1 else 0 end' 2>/dev/null || echo 0)
+    | (if (($s.requestedRun // "") == $run)
+           and (($s.requestedFirst429At // 0) > 0)
+           and (($s.requestedFirst429At // 0) == ($s.first429At // 0))
+        then "1" else "0" end),
+      ($s.userInitiated == true),
+      ($s.continuation == true),
+      ($s.first429At // 0)' 2>/dev/null)
   [ "$REQUESTED_ALREADY" = "1" ] || REQUESTED_ALREADY=0
+  [ "$CHOSEN_USER" = "true" ] || CHOSEN_USER=false
+  [ "$CHOSEN_CONT" = "true" ] || CHOSEN_CONT=false
+  case "$CHOSEN_FIRST" in ''|*[!0-9]*) CHOSEN_FIRST=0 ;; esac
 fi
 if [ -n "$CHOSEN" ]; then
   FILE="$DIR/$CHOSEN.json"
   TMP="$FILE.tmp.$$"
-  CHOSEN_USER=$(printf '%s' "$NEW" | jq -r --arg sid "$CHOSEN" '.sessions[$sid].userInitiated == true' 2>/dev/null || echo false)
-  [ "$CHOSEN_USER" = "true" ] || CHOSEN_USER=false
-  CHOSEN_CONT=$(printf '%s' "$NEW" | jq -r --arg sid "$CHOSEN" '.sessions[$sid].continuation == true' 2>/dev/null || echo false)
-  [ "$CHOSEN_CONT" = "true" ] || CHOSEN_CONT=false
-  CHOSEN_FIRST=$(printf '%s' "$NEW" | jq -r --arg sid "$CHOSEN" '.sessions[$sid].first429At // 0' 2>/dev/null || echo 0)
-  case "$CHOSEN_FIRST" in ''|*[!0-9]*) CHOSEN_FIRST=0 ;; esac
   if [ "$REQUESTED_ALREADY" = "1" ]; then
     echo "rollover: request already queued for $(redact_sid "$CHOSEN") (reason=$REASON, first429At=$CHOSEN_FIRST, run=$RUN); not rewriting or re-triggering"
     NEW=$(printf '%s' "$NEW" | jq -c --arg sid "$CHOSEN" '

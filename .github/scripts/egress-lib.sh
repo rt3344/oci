@@ -11,14 +11,25 @@ set -uo pipefail
 # R3997: egress selection/preflight/hot-switch defaults and normalization live
 # in one pure helper; resolve it next to this file so direct sourcing and copied
 # test fixtures use the same source.
-_egress_lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# R4009: avoid a subshell for the common sourced path; keep the relative dir
+# working for `. ./egress-lib.sh` and `. egress-lib.sh` too.
+_egress_lib_src="${BASH_SOURCE[0]}"
+case "$_egress_lib_src" in
+  */*) _egress_lib_dir="${_egress_lib_src%/*}" ;;
+  *) _egress_lib_dir="." ;;
+esac
+unset _egress_lib_src
 # shellcheck source=egress-config-lib.sh
 . "$_egress_lib_dir/egress-config-lib.sh"
 unset _egress_lib_dir
 # R2956/R2974（D8）：桥的 relaySourceDir() 对 HOME 做 trim 且纯空白回退 /root；
 # 这里必须解析到同一个目录，否则（例如 HOME="   "）桥写 A、selector 读 B，
 # 菜单偏好静默失效。未设置时也会在 set -u 下崩在下面的路径展开。
-HOME="$(printf '%s' "${HOME:-}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+case "${HOME:-}" in
+  ''|[[:space:]]*|*[[:space:]])
+    HOME="$(printf '%s' "${HOME:-}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+    ;;
+esac
 [ -n "$HOME" ] || HOME=/root
 
 EGRESS_STATE_DIR="${EGRESS_STATE_DIR:-${RUNNER_TEMP:-/tmp}/egress}"
@@ -151,17 +162,25 @@ egress_relay_url_from_pref() {
   egress_normalize_relay_url "$url"
 }
 
-_egress_relay_pref_url=$(egress_relay_url_from_pref || true)
+_egress_relay_pref_url=""
+if [ -s "$EGRESS_RELAY_PREF_FILE" ]; then
+  _egress_relay_pref_url=$(egress_relay_url_from_pref || true)
+fi
 if [ -n "$_egress_relay_pref_url" ]; then
   EGRESS_RELAY_URL="$_egress_relay_pref_url"
 else
   # R2998：env URL 必须与偏好 URL 同口径；非法值回落默认，与 TS
   # effectiveRelaySource() 一致，不再把带控制字符的仓库变量直接交给 curl。
-  _egress_relay_env_url=$(egress_normalize_relay_url "${EGRESS_RELAY_URL:-}" || true)
+  _egress_relay_env_url=""
+  if [ -n "${EGRESS_RELAY_URL:-}" ]; then
+    _egress_relay_env_url=$(egress_normalize_relay_url "${EGRESS_RELAY_URL:-}" || true)
+  fi
   if [ -n "$_egress_relay_env_url" ]; then
     EGRESS_RELAY_URL="$_egress_relay_env_url"
+  elif [ -n "${EGRESS_RELAY_SOURCE:-}" ]; then
+    EGRESS_RELAY_URL="https://raw.githubusercontent.com/Xiaobei09/proxyip/main/data/valid/${EGRESS_RELAY_SOURCE}"
   else
-    EGRESS_RELAY_URL="$(egress_relay_default_url)"
+    EGRESS_RELAY_URL="$EGRESS_RELAY_DEFAULT_URL"
   fi
 fi
 

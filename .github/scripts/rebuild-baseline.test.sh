@@ -22,7 +22,16 @@ command -v git >/dev/null 2>&1 || { echo "SKIP  git is required"; echo "rebuild-
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/rebuild-baseline.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp/home"
+mkdir -p "$tmp/home" "$tmp/bin"
+# R4009: the push-failure path sleeps 4s between five attempts (~20s); shim
+# sleep so the retry loop still runs all attempts without burning CI wall time.
+cat > "$tmp/bin/sleep" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$tmp/sleep.log"
+exit 0
+EOF
+chmod +x "$tmp/bin/sleep"
+: > "$tmp/sleep.log"
 # Isolate from the developer's global git config and from the enclosing CI
 # checkout: nothing here may resolve to the real repository.
 export GIT_CONFIG_NOSYSTEM=1
@@ -34,10 +43,10 @@ run() { # run <SESSIONS_DIR-or-empty> [expected-repo] -> sets OUT, RC
   local dir="${1-}" expected="${2:-test-owner/ocs}"
   if [ -z "$dir" ]; then
     OUT=$(env -u SESSIONS_DIR HOME="$HOME" GIT_CONFIG_NOSYSTEM=1 SESSIONS_REPO="$expected" \
-            timeout 120 bash "$S" 2>&1); RC=$?
+            PATH="$tmp/bin:$PATH" timeout 120 bash "$S" 2>&1); RC=$?
   else
     OUT=$(SESSIONS_DIR="$dir" HOME="$HOME" GIT_CONFIG_NOSYSTEM=1 SESSIONS_REPO="$expected" \
-            timeout 120 bash "$S" 2>&1); RC=$?
+            PATH="$tmp/bin:$PATH" timeout 120 bash "$S" 2>&1); RC=$?
   fi
 }
 
@@ -112,7 +121,7 @@ ck "missing origin wipes nothing" "$([ -f "$d/SENTINEL" ] && [ -f "$d/sessions/a
 # verified, so the destructive reset must fail closed instead of guessing.
 d="$tmp/no-expected"; mk_repo "$d" "$bare"
 OUT=$(env -u SESSIONS_REPO SESSIONS_DIR="$d" HOME="$HOME" GIT_CONFIG_NOSYSTEM=1 \
-        timeout 120 bash "$S" 2>&1); RC=$?
+        PATH="$tmp/bin:$PATH" timeout 120 bash "$S" 2>&1); RC=$?
 ck "empty SESSIONS_REPO is refused" "$([ "$RC" -eq 1 ] && echo 0 || echo 1)"
 ck "empty SESSIONS_REPO names the reason" "$(grep -q 'SESSIONS_REPO is empty' <<<"$OUT" && echo 0 || echo 1)"
 ck "empty SESSIONS_REPO wipes nothing" "$([ -f "$d/SENTINEL" ] && echo 0 || echo 1)"
@@ -175,11 +184,17 @@ ck "new owner pushed the baseline" \
 # ------------------------------------------------------------------ push failure
 # A push that cannot succeed must fail the step: reporting success would leave
 # the operator believing the reset landed while the remote still holds the old
-# baseline. `sleep 4` between the five attempts bounds this at ~20s.
+# baseline. `sleep 4` between the five attempts bounds this at ~20s; the shim
+# keeps that retry loop intact while the sleep log proves all five ran.
 d="$tmp/push-fail"; mk_repo "$d" "$tmp/dead-remote/test-owner/ocs.git"
+: > "$tmp/sleep.log"
 run "$d"
 ck "unreachable origin fails the reset" "$([ "$RC" -eq 1 ] && echo 0 || echo 1)"
 ck "push failure is reported after all attempts" "$(grep -q 'failed after 5 attempts' <<<"$OUT" && echo 0 || echo 1)"
+ck "push failure retried all five attempts with the production backoff" \
+   "$([ "$(grep -c 'baseline push attempt [1-5] failed' <<<"$OUT")" -eq 5 ] \
+      && [ "$(wc -l < "$tmp/sleep.log" 2>/dev/null | tr -d ' ')" = "5" ] \
+      && [ "$(sort -u "$tmp/sleep.log" | tr -d ' ')" = "4" ] && echo 0 || echo 1)"
 ck "push failure is not reported as success" "$(grep -q 'baseline pushed (single commit)' <<<"$OUT" && echo 1 || echo 0)"
 
 # ------------------------------------------------------------- workflow wiring

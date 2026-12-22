@@ -38,7 +38,11 @@ WINDOW="${BOT_ACTIVE_WINDOW_SECONDS:-900}"
 # R2668 follow-up: Actions logs are world-readable. Never echo a complete
 # session id; keep the same 8-character prefix used by run-opencode.sh.
 redact_sid() {
-  printf '%s' "$1" | sed -E 's/^(ses_[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+$/\1…/'
+  if [[ "$1" =~ ^(ses_[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+$ ]]; then
+    printf '%s…' "${BASH_REMATCH[1]}"
+  else
+    printf '%s' "$1"
+  fi
 }
 
 # Unknown registry = cannot enumerate bots = never pause.

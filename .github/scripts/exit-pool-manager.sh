@@ -61,6 +61,10 @@ SUPERVISOR_PID="${EXIT_POOL_SUPERVISOR_PID:-0}"
 MODE="${1:-loop}"
 MODE="${MODE#--}"
 [ "$MODE" = "once" ] || MODE="loop"
+# R4009: `--once` only needs the final published table; suppress the
+# intermediate writes that keep live bridge watchers current in loop mode.
+MANAGER_ONCE=0
+[ "$MODE" = "once" ] && MANAGER_ONCE=1
 FAIL_COOLDOWN="${EGRESS_EXTRA_FAIL_COOLDOWN:-300}"
 REQUEST_MAX_AGE="${EGRESS_EXTRA_REQUEST_MAX_AGE:-1800}"
 # R3968: the 429 recovery budget is <=10s end to end. The old 5s loop slept
@@ -98,6 +102,12 @@ request_field() { # <file> <key>
 }
 
 write_slots() {
+  [ "$MANAGER_ONCE" = "1" ] && return 0
+  EGRESS_EXTRA_LANES="$EXTRA_LANES" \
+  EGRESS_EXTRA_BASE_PORT="$BASE_PORT" \
+    bash "$SCRIPT_DIR/write-exit-slots.sh"
+}
+write_slots_final() {
   EGRESS_EXTRA_LANES="$EXTRA_LANES" \
   EGRESS_EXTRA_BASE_PORT="$BASE_PORT" \
     bash "$SCRIPT_DIR/write-exit-slots.sh"
@@ -309,7 +319,7 @@ trap cleanup EXIT
 if [ "$MODE" = "once" ]; then
   process_requests
   patrol_idle_quota_lanes
-  write_slots
+  write_slots_final
   exit 0
 fi
 

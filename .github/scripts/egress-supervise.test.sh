@@ -44,7 +44,7 @@ kill -KILL "$host1" 2>/dev/null || true
 wait "$host1" 2>/dev/null || true
 
 # --- live watcher: a normal host exit is not a loss --------------------------
-sleep 0.4 & host2=$!
+sleep 0.2 & host2=$!
 sleep 5 & alive_watch=$!; pids="$pids $alive_watch"
 verdict=$(supervise_host "$host2" "$alive_watch" "$stopfile")
 ck "live watcher returns ok when the host ends" \
@@ -53,9 +53,11 @@ kill -KILL "$alive_watch" 2>/dev/null || true
 wait "$alive_watch" 2>/dev/null || true
 
 # --- dead watcher but a stop marker exists: an ordinary stop -----------------
+# R4009: the stop path already has its own settle coverage below; keep this
+# case's host short and skip the unrelated 6s settle wait.
 : > "$stopfile"
-sleep 5 & host3=$!
-verdict=$(supervise_host "$host3" "$gone" "$stopfile")
+sleep 0.2 & host3=$!
+verdict=$(EGRESS_STUCK_SETTLE=0 supervise_host "$host3" "$gone" "$stopfile")
 ck "dead watcher after a stop marker is an ordinary stop" \
   "$([ "$verdict" = "ok" ] && echo 0 || echo 1)"
 kill -KILL "$host3" 2>/dev/null || true
@@ -82,7 +84,7 @@ wait "$watch_stall" 2>/dev/null || true
 # --- R3848: a fresh log is not a stall --------------------------------------
 fresh="$tmp/fresh.log"
 printf 'x\n' > "$fresh"
-sleep 0.4 & host_fresh=$!
+sleep 0.2 & host_fresh=$!
 sleep 5 & watch_fresh=$!; pids="$pids $watch_fresh"
 verdict=$(EGRESS_SUPERVISE_STALL_EVERY=1 \
   supervise_host "$host_fresh" "$watch_fresh" "$stopfile" "" 60 "$fresh")
@@ -92,7 +94,7 @@ kill -KILL "$watch_fresh" 2>/dev/null || true
 wait "$watch_fresh" 2>/dev/null || true
 
 # --- no watcher pid recorded: nothing to supervise ---------------------------
-sleep 0.3 & host4=$!
+sleep 0.1 & host4=$!
 verdict=$(supervise_host "$host4" "" "$stopfile")
 ck "empty watcher pid is not treated as a loss" \
   "$([ "$verdict" = "ok" ] && echo 0 || echo 1)"
@@ -113,8 +115,8 @@ wait "$host5" 2>/dev/null || true
 # `timeout` wrapper makes the wait return first; the supervisor must still wait
 # for the verdict instead of calling this an external kill and relaying.
 : > "$stopfile"
-sleep 0.3 & host6=$!
-( sleep 1; : > "$stuckfile" ) &
+sleep 0.1 & host6=$!
+( sleep 0.2; : > "$stuckfile" ) &
 writer=$!
 verdict=$(EGRESS_STUCK_SETTLE=4 supervise_host "$host6" "" "$stopfile" "$stuckfile")
 ck "a marker written after the host exits is still reported stuck" \
@@ -124,7 +126,7 @@ rm -f "$stuckfile" "$stopfile"
 
 # --- R3787: a normal stop with no marker is not a stuck host ----------------
 : > "$stopfile"
-sleep 0.3 & host7=$!
+sleep 0.1 & host7=$!
 verdict=$(EGRESS_STUCK_SETTLE=1 supervise_host "$host7" "" "$stopfile")
 ck "a normal stop without a marker stays ok" \
   "$([ "$verdict" = "ok" ] && echo 0 || echo 1)"

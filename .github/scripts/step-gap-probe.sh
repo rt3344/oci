@@ -141,11 +141,41 @@ host_pids() {
   done | sort -nu | head -4
 }
 
+# Pure-bash /proc readers: capture() samples host processes repeatedly and the
+# old per-field cat/awk/ls forks multiplied by every host thread made one
+# capture cost ~3s in CI. Keep the same metadata with shell builtins only.
+proc_state() { # <stat-path>
+  local line
+  [ -r "$1" ] || return 0
+  IFS= read -r line < "$1" 2>/dev/null || return 0
+  line="${line##*) }"
+  printf '%s' "${line%% *}"
+}
+
+proc_rss_kb() { # <status-path>
+  local key value _rest
+  [ -r "$1" ] || return 0
+  while read -r key value _rest; do
+    if [ "$key" = "VmRSS:" ]; then
+      printf '%s' "$value"
+      return 0
+    fi
+  done < "$1" 2>/dev/null
+}
+
 capture() {
   local sid="$1" seq="$2" reason="$3" idle="$4" finish="$5"
   local file epoch pid t
+  local pids="" pids_csv="" pid_list=""
   epoch=${NOW_OVERRIDE:-$(date +%s)}
   file="$OUT/gap-${sid}-${seq}-${epoch}.txt"
+  # Resolve the host PID set once: process, thread, socket and child sections
+  # all describe the same snapshot and previously re-ran pgrep per section.
+  pids=$(host_pids)
+  if [ -n "$pids" ]; then
+    pids_csv="${pids//$'\n'/,}"
+    pid_list="$pids"
+  fi
   {
     printf 'ts=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     printf 'session=%s seq=%s reason=%s idle=%ss finish=%s\n' "$sid" "$seq" "$reason" "$idle" "$finish"
@@ -178,32 +208,47 @@ for rseq, typ, tc, tu, raw in rows[-8:]:
     )
 PY
     printf '\n[process]\n'
-    local any=0
-    for pid in $(host_pids); do
+    local any=0 comm="" state="" threads=0 rss=""
+    for pid in $pid_list; do
       any=1
+      comm=""
+      [ -r "/proc/$pid/comm" ] && IFS= read -r comm < "/proc/$pid/comm" || comm=""
+      state=$(proc_state "/proc/$pid/stat")
+      threads=0
+      for t in "/proc/$pid/task"/*; do
+        [ -d "$t" ] && threads=$((threads + 1))
+      done
+      rss=$(proc_rss_kb "/proc/$pid/status")
       printf 'pid=%s comm=%s state=%s threads=%s rss_kb=%s\n' "$pid" \
-        "$(cat "/proc/$pid/comm" 2>/dev/null)" \
-        "$(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null)" \
-        "$(ls "/proc/$pid/task" 2>/dev/null | wc -l)" \
-        "$(awk '/VmRSS/{print $2}' "/proc/$pid/status" 2>/dev/null)"
+        "$comm" "$state" "$threads" "$rss"
     done
     [ "$any" = 1 ] || echo 'no opencode process found'
     printf '\n[threads (tid comm state wchan)]\n'
-    for pid in $(host_pids); do
+    local tstat trest wchan=""
+    for pid in $pid_list; do
       for t in "/proc/$pid/task"/*; do
         [ -d "$t" ] || continue
-        printf '  %s %s %s %s\n' "$(basename "$t")" \
-          "$(cat "$t/comm" 2>/dev/null)" \
-          "$(awk '{print $3}' "$t/stat" 2>/dev/null)" \
-          "$(cat "$t/wchan" 2>/dev/null)"
+        comm=""; state=""; wchan=""
+        [ -r "$t/comm" ] && IFS= read -r comm < "$t/comm" || comm=""
+        if [ -r "$t/stat" ] && IFS= read -r tstat < "$t/stat"; then
+          trest="${tstat##*) }"
+          state="${trest%% *}"
+        fi
+        [ -r "$t/wchan" ] && IFS= read -r wchan < "$t/wchan" || wchan=""
+        printf '  %s %s %s %s\n' "${t##*/}" "$comm" "$state" "$wchan"
       done
     done | head -80
+    local ss_out="" ss_re=""
+    if command -v ss >/dev/null 2>&1 && [ -n "$pids_csv" ]; then
+      # One tcpinfo listing feeds both socket sections; the basic rows are the
+      # same connection lines and the extra detail lines never carry pid=.
+      ss_re="pid=(${pids_csv//,/\|}),"
+      ss_out=$(ss -tnpi 2>/dev/null || true)
+    fi
     printf '\n[sockets]\n'
     if command -v ss >/dev/null 2>&1; then
-      local pids
-      pids=$(host_pids | paste -sd, -)
-      if [ -n "$pids" ]; then
-        ss -tnp 2>/dev/null | grep -E "pid=(${pids//,/\|})," | head -20 || echo 'no sockets from host pids'
+      if [ -n "$pids_csv" ]; then
+        printf '%s\n' "$ss_out" | grep -E "$ss_re" | head -20 || echo 'no sockets from host pids'
       else
         echo 'no host pids'
       fi
@@ -212,11 +257,9 @@ PY
     fi
     printf '\n[sockets tcpinfo]\n'
     if command -v ss >/dev/null 2>&1; then
-      local pids_i
-      pids_i=$(host_pids | paste -sd, -)
-      if [ -n "$pids_i" ]; then
+      if [ -n "$pids_csv" ]; then
         # bytes_acked/bytes_received 是累计值：两次采样对比即可判断空档里到底有没有字节在动。
-        ss -tnpi 2>/dev/null | grep -E "pid=(${pids_i//,/\|})," | head -16 | cut -c1-300 || echo 'no sockets from host pids'
+        printf '%s\n' "$ss_out" | grep -E "$ss_re" | head -16 | cut -c1-300 || echo 'no sockets from host pids'
       else
         echo 'no host pids'
       fi
@@ -224,9 +267,9 @@ PY
       echo 'ss unavailable'
     fi
     printf '\n[host children]\n'
-    for pid in $(host_pids); do
-      ps -o pid,ppid,stat,etime,wchan:28,args --ppid "$pid" 2>/dev/null | head -12
-    done
+    if [ -n "$pids_csv" ]; then
+      ps -o pid,ppid,stat,etime,wchan:28,args --ppid "$pids_csv" 2>/dev/null | head -12
+    fi
     printf '\n[host log tail (session)]\n'
     if [ -s "$HOST_LOG" ]; then
       grep -a "sessionID=$sid" "$HOST_LOG" 2>/dev/null | tail -12 | cut -c1-400

@@ -18,8 +18,38 @@ ck() { local msg="$1" rc="$2"; if [ "$rc" -eq 0 ]; then echo "PASS  $msg"; else 
 [ -x "$ZG" ] || { echo "FAIL  zengate preflight is executable"; echo "egress-preflight-zengate: FAIL"; exit 1; }
 
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/bin" "$tmp/probe"
+REAL_SLEEP="$(command -v sleep)"
+export SLEEP_LOG="$tmp/sleep.log"
+: > "$SLEEP_LOG"
+# R4009: observe the zengate ack wait without changing its production bounds.
+# Log every sleep the script asks for, then let the real sleep run (the fast
+# path only needs one 0.02s poll, while the explicit no-ack case exercises the
+# full 25-poll fallback once).
+cat > "$tmp/bin/sleep" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$SLEEP_LOG"
+exec "$REAL_SLEEP" "\$@"
+EOF
+chmod +x "$tmp/bin/sleep"
+# Simulate the probe proxy's epoch.ack writer so the normal fast path completes
+# on its first poll; a flag file disables it for the explicit fallback test.
+rm -f "$tmp/stop-ack" "$tmp/noack"
+(
+  last=""
+  while [ ! -f "$tmp/stop-ack" ]; do
+    if [ ! -f "$tmp/noack" ]; then
+      e=$(cat "$tmp/probe/epoch" 2>/dev/null || true)
+      if [ -n "$e" ] && [ "$e" != "$last" ]; then
+        printf '%s\n' "$e" > "$tmp/probe/epoch.ack"
+        last="$e"
+      fi
+    fi
+    "$REAL_SLEEP" 0.005
+  done
+) &
+ACK_PID=$!
+trap 'touch "$tmp/stop-ack"; kill "$ACK_PID" 2>/dev/null || true; wait "$ACK_PID" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 
 # Fake curl: honour -D/--data-binary, optionally echo the request nonce as the
 # completion content, and finish with `\n<code>` like `-w '\n%{http_code}'`.
@@ -96,6 +126,18 @@ check "EGRESS_SHORT_RETRY_MAX=20: a 38000s hint is still quota" 429 quota 1
 FAKE_CODE=429 FAKE_BODY="$free429" FAKE_HDR="$long_hdr" run
 ck "meta records the classified reason" "$(grep -qx 'reason=quota' "$META" 2>/dev/null && echo 0 || echo 1)"
 ck "meta records the provider reset window" "$(grep -qx 'retry_after=38000' "$META" 2>/dev/null && echo 0 || echo 1)"
+
+# --- no-ack fallback --------------------------------------------------------
+# Older probe proxies never write epoch.ack. The bounded wait must still finish
+# and the probe must not hang or skip the request; verify the exact production
+# poll/fallback counts once (the normal cases above use the fast path).
+: > "$tmp/noack"; : > "$SLEEP_LOG"
+FAKE_CODE=200 FAKE_ECHO_NONCE=1 run
+check "missing epoch.ack falls back to bounded wait and still succeeds" 200 ok 0
+ck "no-ack fallback polls 25 times then waits 0.1s" \
+  "$([ "$(grep -c '^0\.02$' "$SLEEP_LOG")" -eq 25 ] \
+     && [ "$(grep -c '^0\.1$' "$SLEEP_LOG")" -eq 1 ] && echo 0 || echo 1)"
+rm -f "$tmp/noack"
 
 # --- the old blanket rule is gone ------------------------------------------
 ck "the classifier separates free-limit bodies from bare 429s" \

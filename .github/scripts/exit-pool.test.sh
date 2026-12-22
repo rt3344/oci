@@ -162,6 +162,10 @@ printf 'relay:9.9.9.9:443\n' > "$EGRESS_STATE_DIR/slots/1/upstream"
 bash "$WRITER" >/dev/null 2>&1
 ck "R3780: existing lane 1 upstream survives a refresh" \
   "$([ "$(slotready 1)" = true ] && [ "$(slot 1 | jq -r '.upstream')" = 'relay:9.9.9.9:443' ] && echo 0 || echo 1)"
+printf 'a"b\\c\td\001e\013f\177g\n' > "$EGRESS_STATE_DIR/slots/1/upstream"
+bash "$WRITER" >/dev/null 2>&1
+ck "R4009: publisher JSON-escapes quote/backslash/control characters" \
+  "$([ "$(slot 1 | jq -r '.upstream')" = "$(printf 'a"b\\c\td\001e\013f\177g')" ] && echo 0 || echo 1)"
 
 # ── R3789: rotate request re-selects an existing lane ────────────────────
 fresh

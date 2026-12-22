@@ -11,6 +11,10 @@ PROBE="$HERE/step-gap-probe.sh"
 . "$HERE/fixtures/session.sh"
 TD="$(mktemp -d)"
 trap 'rm -rf "$TD"' EXIT
+# Isolate the live-log tails from the developer's ~1MB host/plugin logs; the
+# probe matrix only checks their wiring (R3864 covers the path resolution).
+export STEP_GAP_HOST_LOG="$TD/no-host.log"
+export STEP_GAP_PLUGIN_LOG="$TD/no-plugin.log"
 fail=0
 total=0
 ck() {
@@ -116,6 +120,7 @@ ck "采集带 tcpinfo 累计字节节（两次采样可判有无字节流动）"
 printf '2026-12-14T00:00:00Z ses_gap plugin-tap-marker\n' > "$TD/plugin-tap.log"
 STEP_GAP_DB="$DB" STEP_GAP_OUT="$TD/out7" STEP_GAP_NOW="$NOW" STEP_GAP_ONCE=1 \
   STEP_GAP_THRESHOLD=90 STEP_GAP_NO_START_THRESHOLD=180 AC_TAP_PATH="$TD/plugin-tap.log" \
+  STEP_GAP_PLUGIN_LOG="" \
   bash "$PROBE" > /dev/null 2>&1
 CAP7=$(ls "$TD"/out7/gap-ses_gap-* 2>/dev/null | head -1)
 ck "R3864: AC_TAP_PATH 指定的插件日志进入采集" \

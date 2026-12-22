@@ -48,6 +48,61 @@ REG="$CFG/tg-bots.json"
 LEDGER="${TG_PEER_INBOUND_PATH:-${TG_NOTIFY_PEER_LEDGER:-/tmp/opencode/tg-peer-inbound.json}}"
 MAX_ATTEMPTS="${TG_NOTIFY_MAX_ATTEMPTS:-3}"
 PREFERRED_ATTEMPTS="${TG_NOTIFY_PREFERRED_ATTEMPTS:-2}"
+# R4009: each invocation routes through several candidate Bots; cache the JSON
+# switch/registry files in bash once instead of forking jq per candidate/field.
+HAVE_JQ=0
+command -v jq >/dev/null 2>&1 && HAVE_JQ=1
+declare -A OPS_BOT_ON=() REG_ENV=() REG_SEEN=()
+OPS_LOADED=0
+OPS_GLOBAL=""
+REG_LOADED=0
+REG_IDS=()
+load_ops_cache() {
+  [ "$OPS_LOADED" = 1 ] && return 0
+  OPS_LOADED=1
+  [ -s "$OPS" ] || return 0
+  [ "$HAVE_JQ" = 1 ] || return 0
+  local line k v
+  while IFS= read -r line; do
+    case "$line" in
+      global=true) OPS_GLOBAL=true ;;
+      global=false) OPS_GLOBAL=false ;;
+      *=*)
+        k=${line%%=*}; v=${line#*=}
+        case "$v" in true|false) OPS_BOT_ON["$k"]="$v" ;; esac
+        ;;
+    esac
+  done < <(jq -r '
+    (if (.enabled? | type) == "boolean" then "global=" + (.enabled | tostring) else empty end),
+    ((.bots? // {}) | if type == "object" then to_entries[] else empty end
+      | select((.value.enabled? | type) == "boolean")
+      | .key + "=" + (.value.enabled | tostring))' "$OPS" 2>/dev/null || true)
+}
+load_registry_cache() {
+  [ "$REG_LOADED" = 1 ] && return 0
+  REG_LOADED=1
+  [ -s "$REG" ] || return 0
+  local id envf
+  if [ "$HAVE_JQ" = 1 ]; then
+    while IFS=$'\t' read -r id envf; do
+      [ -n "$id" ] || continue
+      if [ -n "${REG_SEEN[$id]+x}" ]; then
+        [ -z "${REG_ENV[$id]:-}" ] && [ -n "$envf" ] && REG_ENV["$id"]="$envf"
+        continue
+      fi
+      REG_SEEN["$id"]=1
+      REG_IDS+=("$id")
+      [ -n "$envf" ] && REG_ENV["$id"]="$envf"
+    done < <(jq -r '.bots[]? | [(.id // ""), (.envFile // "")] | @tsv' "$REG" 2>/dev/null || true)
+  else
+    while IFS= read -r id; do
+      [ -n "$id" ] || continue
+      [ -n "${REG_SEEN[$id]+x}" ] && continue
+      REG_SEEN["$id"]=1
+      REG_IDS+=("$id")
+    done < <(sed -nE 's/.*"id"[[:space:]]*:[[:space:]]*"([A-Za-z0-9_-]+)".*/\1/p' "$REG" 2>/dev/null || true)
+  fi
+}
 
 if [ -z "${TG_BOT_TOKEN:-}" ] || [ -z "${TG_PUSH_CHAT:-}" ]; then
   echo "::warning::TG_BOT_TOKEN/TG_PUSH_CHAT missing; ${tag} notice skipped"
@@ -64,11 +119,10 @@ fi
 ops_bot_on() {
   local bot="$1" v
   [ -s "$OPS" ] || return 0
-  if command -v jq >/dev/null 2>&1; then
-    v=$(jq -r --arg b "$bot" '
-      if (.bots[$b].enabled? | type) == "boolean" then (.bots[$b].enabled | tostring)
-      elif (.enabled? | type) == "boolean" then (.enabled | tostring)
-      else "true" end' "$OPS" 2>/dev/null || echo true)
+  if [ "$HAVE_JQ" = 1 ]; then
+    load_ops_cache
+    v="${OPS_BOT_ON[$bot]:-}"
+    [ -n "$v" ] || v="$OPS_GLOBAL"
     [ "$v" = "false" ] && return 1
     return 0
   fi
@@ -87,8 +141,28 @@ ops_bot_on() {
 
 env_field() {
   # $1=env file, $2=field. Never logs the value.
-  sed -n "s/^[[:space:]]*\(export[[:space:]]*\)\{0,1\}${2}=//p" "$1" 2>/dev/null \
-    | head -1 | tr -d '\r' | sed -E "s/^[\"']//; s/[\"']$//"
+  local f="$1" key="$2" line s r cand val
+  [ -r "$f" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    s="$line"
+    s="${s#"${s%%[![:space:]]*}"}"
+    cand="$s"
+    if [ "${s#export}" != "$s" ]; then
+      r="${s#export}"
+      r="${r#"${r%%[![:space:]]*}"}"
+      case "$r" in "${key}="*) cand="$r" ;; esac
+    fi
+    case "$cand" in
+      "${key}="*)
+        val="${cand#${key}=}"
+        val="${val//$'\r'/}"
+        case "$val" in \"*|\'*) val="${val#?}" ;; esac
+        case "$val" in *\"|*\') val="${val%?}" ;; esac
+        printf '%s' "$val"
+        return 0
+        ;;
+    esac
+  done < "$f"
 }
 
 load_candidate() {
@@ -100,8 +174,9 @@ load_candidate() {
     TOKEN="${TG_BOT_TOKEN:-}"
     CHAT="${TG_PUSH_CHAT:-}"
   else
-    if command -v jq >/dev/null 2>&1 && [ -s "$REG" ]; then
-      envf=$(jq -r --arg id "$bot" '.bots[]? | select(.id == $id) | .envFile // empty' "$REG" 2>/dev/null | head -1)
+    if [ "$HAVE_JQ" = 1 ] && [ -s "$REG" ]; then
+      load_registry_cache
+      envf="${REG_ENV[$bot]:-}"
     fi
     if [ -z "$envf" ]; then
       # jq-less / registry-less fallback. R2732: the old single guess
@@ -371,12 +446,12 @@ add_candidate() {
 # other registered Bot. The registry tail matters when the last-used Bot is
 # OFF: an enabled bot5 must still be reachable even if bot6/primary are OFF.
 latest=""
-if command -v jq >/dev/null 2>&1 && [ -s "$LEDGER" ]; then
+if [ "$HAVE_JQ" = 1 ] && [ -s "$LEDGER" ]; then
   latest=$(jq -r 'to_entries | map(select((.value.in // 0) > 0)) | sort_by(.value.in) | last | .key // empty' "$LEDGER" 2>/dev/null || true)
 fi
 add_candidate "$latest"
 configured="bot6"
-if command -v jq >/dev/null 2>&1 && [ -s "$OPS" ]; then
+if [ "$HAVE_JQ" = 1 ] && [ -s "$OPS" ]; then
   configured=$(jq -r '.notifyBot // "bot6"' "$OPS" 2>/dev/null | head -1 || true)
 fi
 # A hand-edited/invalid notifyBot falls back to the documented default rather
@@ -385,15 +460,8 @@ valid_bot "$configured" || configured="bot6"
 add_candidate "$configured"
 add_candidate "primary"
 if [ -s "$REG" ]; then
-  if command -v jq >/dev/null 2>&1; then
-    while IFS= read -r id; do add_candidate "$id"; done \
-      < <(jq -r '.bots[]?.id // empty' "$REG" 2>/dev/null || true)
-  else
-    # jq-less fallback for candidate discovery only; switch parsing is still
-    # conservative (per-Bot files are treated as ON when they cannot be read).
-    while IFS= read -r id; do add_candidate "$id"; done \
-      < <(sed -nE 's/.*"id"[[:space:]]*:[[:space:]]*"([A-Za-z0-9_-]+)".*/\1/p' "$REG" 2>/dev/null || true)
-  fi
+  load_registry_cache
+  for id in "${REG_IDS[@]}"; do add_candidate "$id"; done
 fi
 
 echo "telegram ${tag} routing (class=${notify_class:-global}): ${CANDIDATES[*]}"

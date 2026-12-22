@@ -71,20 +71,47 @@ start_watcher() { # $1 = sandbox dir
   ) >/dev/null 2>&1 &
   printf '%s' "$!"
 }
+# R4009: wait for observable startup/output instead of fixed 1-2s sleeps.
+wait_watch_start() { # $1 = sandbox dir
+  local i
+  for i in $(seq 1 250); do
+    grep -qF 'watch start' "$1/state/watch.log" 2>/dev/null && return 0
+    sleep 0.02
+  done
+  return 1
+}
+wait_tail_attached() { # $1 = watcher pid
+  local i
+  for i in $(seq 1 250); do
+    pgrep -P "$1" -x tail >/dev/null 2>&1 && return 0
+    sleep 0.02
+  done
+  return 1
+}
 stop_watcher() { # $1 = pid (leader of its own session/group)
+  local i st
   kill -TERM "-$1" 2>/dev/null || kill -TERM "$1" 2>/dev/null
-  sleep 1
+  for i in $(seq 1 50); do
+    st=$(cat "/proc/$1/stat" 2>/dev/null || true)
+    case "${st##*\) }" in Z*) break ;; esac
+    [ -n "$st" ] || break
+    sleep 0.02
+  done
   kill -KILL "-$1" 2>/dev/null || kill -KILL "$1" 2>/dev/null
   wait "$1" 2>/dev/null
 }
 
 sb401="$tmp/401"
 pid=$(start_watcher "$sb401")
-sleep 2
+wait_watch_start "$sb401"
+wait_tail_attached "$pid"
 printf '%s\n' "$card401" >> "$sb401/run.log"
-sleep 1
+for _ in $(seq 1 100); do
+  grep -qF 'provider credential rejected' "$sb401/state/watch.log" 2>/dev/null && break
+  sleep 0.05
+done
 printf '%s\n' "$card401" >> "$sb401/run.log"   # repaint: must not double-log
-sleep 2
+sleep 0.3
 stop_watcher "$pid"
 wl401="$sb401/state/watch.log"
 ck "401 line logs the credential explanation" \
@@ -102,9 +129,13 @@ ck "401 blacklists no exit" \
 WATCH_SKIP_PROBE=1
 sb403="$tmp/403"
 pid=$(start_watcher "$sb403")
-sleep 2
+wait_watch_start "$sb403"
+wait_tail_attached "$pid"
 printf '%s\n' "$card403" >> "$sb403/run.log"
-for _ in $(seq 1 30); do [ -f "$sb403/state/stop" ] && break; sleep 0.5; done
+for _ in $(seq 1 200); do
+  [ -f "$sb403/state/stop" ] && grep -qF 'opencode --standalone' "$sb403/pkill.log" 2>/dev/null && break
+  sleep 0.05
+done
 stop_watcher "$pid"
 wl403="$sb403/state/watch.log"
 ck "403 still writes the provider-auth-403 stop marker" \

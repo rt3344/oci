@@ -21,7 +21,11 @@ REQ_DIR="${ROLLOVER_REQUEST_DIR:-${HOME:-/root}/.config/opencode/rollover-reques
 # R3053（D6）：Actions 日志所有人可读；文件名里的完整 ses_ id 不能原样 echo。
 # 与 write-rollover-requests.sh / bot-sessions-active.sh 用同一 8 字符截断口径。
 redact_sid() {
-  printf '%s' "$1" | sed -E 's/^(ses_[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+$/\1…/'
+  if [[ "$1" =~ ^(ses_[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+$ ]]; then
+    printf '%s…' "${BASH_REMATCH[1]}"
+  else
+    printf '%s' "$1"
+  fi
 }
 # 日志里传的是 claim 文件名而不是裸 sid；先剥掉 .json/.claimed-* 后缀再交给
 # 同一个 redact_sid，避免为了适配文件名另写一份口径。
