@@ -22,6 +22,11 @@ fi
 # R2631 (operator: "ci日志的格式很混乱"): shared formatting helpers for
 # the post-run diagnostics. Sections keep the evidence scannable;
 # clip bounds TUI/stack-trace lines that would otherwise wrap.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# R3032/R4013: token/id redaction rules are shared with egress-watch.sh and
+# tg-notify.sh via redact-lib.sh; only the message-body field rule is local.
+# shellcheck source=redact-lib.sh
+. "$SCRIPT_DIR/redact-lib.sh"
 section() { printf '\n== %s ==\n' "$*"; }
 clip() { cut -c1-240; }
 # R2661/R2668（运营者：「检查 CI 有没有泄露消息内容/敏感信息」）：这个仓库是
@@ -30,22 +35,8 @@ clip() { cut -c1-240; }
 # Telegram token / Bearer 凭据形状的意外拼接，并把完整 ses_/msg_ id 截成
 # 前 8 位（保留关联性，不能用于回查私有会话）。
 redact() {
-  sed -E \
-    -e 's/(^|[[:space:]])(text|excerpt|content|prompt|userText|message)=("[^"]*"|[^[:space:]]+)/\1\2=<redacted>/g' \
-    -e 's#(/bot)[0-9]{8,10}:[A-Za-z0-9_-]{30,}#\1<telegram-token>#g' \
-    -e 's/(^|[^0-9A-Za-z_])[0-9]{8,10}:[A-Za-z0-9_-]{30,}/\1<telegram-token>/g' \
-    -e 's/(^|[^0-9A-Za-z_])bot[0-9]{8,10}:[A-Za-z0-9_-]{30,}/\1bot<telegram-token>/g' \
-    -e 's/(Bearer[[:space:]]+)[A-Za-z0-9._-]+/\1<redacted>/g' \
-    -e 's/(ses_[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+/\1…/g' \
-    -e 's/(msg_[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+/\1…/g' \
-    -e 's#/bot[0-9]{5,}:[A-Za-z0-9_-]{8,}#/bot<redacted>#g' \
-    -e 's/\bbot[0-9]{5,}:[A-Za-z0-9_-]{8,}\b/bot<redacted>/g' \
-    -e 's/[0-9]{6,12}:[A-Za-z0-9_-]{30,}/<telegram-token>/g' \
-    -e 's/sk-[A-Za-z0-9_-]{12,}/<api-token>/g' \
-    -e 's/\b(Bearer)[[:space:]]+[A-Za-z0-9._~+/-]{12,}=*/\1 <bearer-token>/g' \
-    -e 's/([?&](api_key|apikey|access_token|token|key)=)[^&[:space:]"\x27<>]{6,}/\1<token>/gI'
-# R3032（D3）：与 tg-notify 的 redact_notify_text 六条规则逐字同源，
-# 覆盖 sk-/短 Bearer/apiKey 查询参数/短 bot token，避免旁支出口回显第三方凭据。
+  redact_log_shapes \
+    -e 's/(^|[[:space:]])(text|excerpt|content|prompt|userText|message)=("[^"]*"|[^[:space:]]+)/\1\2=<redacted>/g'
 }
 # R2668: public Actions logs are world-readable. Every diagnostic line goes
 # through redact() before it reaches stdout; keep the helper for plain echoes
@@ -91,7 +82,6 @@ fi
 # fall back to the machine-wide pattern match. Only a legacy watcher started by
 # a pre-R3569 run-opencode.sh sees no file at all.
 printf '0 0 0 0\n' > "$EGRESS_DIR/host.pid"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=hot-switch-reason.sh
 . "$SCRIPT_DIR/hot-switch-reason.sh"
 # R3996: single-source stalled-host threshold fallback; the workflow only

@@ -81,7 +81,8 @@ _ro_load_bots() {
   if [ "$_RO_CACHE" = "1" ] && [ "$_RO_BOTS_LOADED" = "1" ]; then return 0; fi
   _RO_BOT_IDS=()
   _RO_BOT_FILES=()
-  local home="${HOME:-/root}" reg="$home/.config/opencode/tg-bots.json"
+  local home="${HOME:-/root}"
+  local reg="$home/.config/opencode/tg-bots.json"
   local id f first=1 ids=()
   if [ -s "$reg" ] && _ro_have_jq; then
     while IFS= read -r id; do

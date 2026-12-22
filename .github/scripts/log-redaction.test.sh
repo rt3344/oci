@@ -14,6 +14,12 @@ set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WATCH="$HERE/egress-watch.sh"
 NOTIFY="$HERE/tg-notify.sh"
+RUNSH="$HERE/run-opencode.sh"
+REDACTLIB="$HERE/redact-lib.sh"
+# R4013: wrappers delegate to the shared pure helpers, so load the library
+# before evaluating the extracted functions.
+# shellcheck source=redact-lib.sh
+. "$REDACTLIB"
 
 fail=0
 total=0
@@ -29,23 +35,51 @@ trap 'rm -rf "$TD"' EXIT
 rw=$(sed -n '/^redact_watch()/,/^}/p' "$WATCH")
 lg=$(sed -n '/^log()/,/^}/p' "$WATCH")
 rn=$(sed -n '/^redact_notify_text()/,/^}/p' "$NOTIFY")
+rr=$(sed -n '/^redact()/,/^}/p' "$RUNSH")
 ck "egress-watch defines redact_watch" "$([ -n "$rw" ] && echo 0 || echo 1)"
 ck "egress-watch defines log" "$([ -n "$lg" ] && echo 0 || echo 1)"
 ck "tg-notify defines redact_notify_text" "$([ -n "$rn" ] && echo 0 || echo 1)"
-if [ -z "$rw" ] || [ -z "$lg" ] || [ -z "$rn" ]; then
+ck "run-opencode defines redact" "$([ -n "$rr" ] && echo 0 || echo 1)"
+if [ -z "$rw" ] || [ -z "$lg" ] || [ -z "$rn" ] || [ -z "$rr" ]; then
   echo "log-redaction: FAIL (functions missing)"
   exit 1
 fi
+
+# R4013: the three shell surfaces must share one rule source, not copies.
+ck "R4013: redact-lib defines both shared helpers" \
+  "$(grep -q '^redact_secret_shapes() {' "$REDACTLIB" && grep -q '^redact_log_shapes() {' "$REDACTLIB" && echo 0 || echo 1)"
+ck "R4013: egress-watch sources redact-lib and delegates redact_watch" \
+  "$(grep -qF '. "$SCRIPT_DIR/redact-lib.sh"' "$WATCH" && grep -qF 'redact_log_shapes' "$WATCH" && echo 0 || echo 1)"
+ck "R4013: tg-notify sources redact-lib and delegates redact_notify_text" \
+  "$(grep -qF '. "$SCRIPT_DIR/redact-lib.sh"' "$NOTIFY" && grep -qF 'redact_secret_shapes' "$NOTIFY" && echo 0 || echo 1)"
+ck "R4013: run-opencode sources redact-lib and delegates redact" \
+  "$(grep -qF '. "$SCRIPT_DIR/redact-lib.sh"' "$RUNSH" && grep -qF 'redact_log_shapes' "$RUNSH" && echo 0 || echo 1)"
+for pat in \
+  '/bot[0-9]{5,}:[A-Za-z0-9_-]{8,}' \
+  'bot[0-9]{5,}:[A-Za-z0-9_-]{8,}' \
+  '[0-9]{6,12}:[A-Za-z0-9_-]{30,}' \
+  'sk-[A-Za-z0-9_-]{12,}' \
+  '[A-Za-z0-9._~+/-]{12,}' \
+  'api_key|apikey|access_token|token|key'; do
+  ok=0
+  grep -qF "$pat" "$REDACTLIB" || ok=1
+  for f in "$WATCH" "$NOTIFY" "$RUNSH"; do
+    grep -qF "$pat" "$f" && ok=1
+  done
+  ck "R4013: shared rule lives once in redact-lib ($pat)" "$ok"
+done
 
 # shellcheck source=egress-lib.sh
 . "$HERE/egress-lib.sh"
 eval "$rw"
 eval "$rn"
+eval "$rr"
 export WATCH_LOG="$TD/watch.log"
 eval "$lg"
 
 wred() { printf '%s' "$1" | redact_watch; }
 nred() { printf '%s' "$1" | redact_notify_text "$1" ""; }
+lred() { printf '%s' "$1" | redact; }
 leaks() { case "$1" in *"$2"*) echo 1 ;; *) echo 0 ;; esac; }
 
 BOT='123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw1'
@@ -139,6 +173,23 @@ ck "both copies redact an sk- key" \
 shape='?token=SECRET123'
 ck "both copies redact a query token" \
   "$([ "$(leaks "$(wred "$shape")" 'SECRET123')" = 0 ] && [ "$(leaks "$(nred "$shape")" 'SECRET123')" = 0 ] && echo 0 || echo 1)"
+
+# ------------------------------------------------- R4013 shared rule source
+# The log surfaces must agree exactly on lines that do not carry a message
+# body field; only run-opencode adds the body-field mask on top.
+mixed="failed https://api.telegram.org/bot$BOT/getMe session=$SES msg=$MSG Authorization: Bearer $BEARER sk-abcdefghijklmnopqrstuv ?apiKey=SECRET123"
+ck "R4013: watch and run-opencode redact a log line identically" \
+  "$([ "$(wred "$mixed")" = "$(lred "$mixed")" ] && echo 0 || echo 1)"
+bodyline="error text=secret-message excerpt=\"quoted body\" sk-abcdefghijklmnopqrstuv"
+ck "R4013: run-opencode still masks message body fields before shared rules" \
+  "$([ "$(lred "$bodyline")" = 'error text=<redacted> excerpt=<redacted> <api-token>' ] && echo 0 || echo 1)"
+leakbody=$(lred "$bodyline")
+ck "R4013: masked body never echoes a secret value" \
+  "$([ "$(leaks "$leakbody" 'secret-message')" = 0 ] && echo 0 || echo 1)"
+# Exact-token replacement in tg-notify is a surface-specific prefix step and
+# must still run before the shared token-shape rules.
+ck "R4013: tg-notify exact token substitution stays before shared rules" \
+  "$([ "$(redact_notify_text 'oops abc123 leaked' 'abc123')" = 'oops *** leaked' ] && echo 0 || echo 1)"
 
 if [ "$fail" -eq 0 ]; then echo "log-redaction: PASS ($total checks)"; else echo "log-redaction: FAIL ($total checks)"; fi
 exit "$fail"

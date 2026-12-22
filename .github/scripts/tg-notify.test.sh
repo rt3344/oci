@@ -7,6 +7,9 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT="$HERE/tg-notify.sh"
+# R4013: redact_notify_text delegates token-shape rules to the shared library.
+# shellcheck source=redact-lib.sh
+. "$HERE/redact-lib.sh"
 wf="$HERE/../workflows/iterate.yml"
 TD=$(mktemp -d)
 trap 'rm -rf "$TD"' EXIT

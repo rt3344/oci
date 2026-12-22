@@ -38,6 +38,11 @@
 # Other bots keep their own setting. A missing/corrupt file means ON.
 set -uo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# R4013: shared shell redaction rules (same source as run-opencode/egress-watch).
+# shellcheck source=redact-lib.sh
+. "$SCRIPT_DIR/redact-lib.sh"
+
 tag="${1:-notice}"
 text=$(cat)
 notify_class="${TG_NOTIFY_CLASS:-}"
@@ -272,18 +277,10 @@ notify_retry_after() {
 redact_notify_text() {
   local s="$1" tok="$2"
   s="${s//${tok}/***}"
-  # R2989（D3）：旧形态只认 8–10 位 bot id 且只防 Telegram token；第三方 token
-  # 被错误体回显时仍会进公开 Actions 日志。与 sessions 侧 log-safe.ts 同口径。
-  # R2999（D3）：上一版阈值/字符集与 sessions 侧 log-safe.ts 的 redactSecrets()
-  # 分叉（sk- 16 vs 12、Bearer 字符集少 ~+/、query key 大小写敏感且少了
-  # apikey），第三方 token 回显仍会进公开日志。逐项对齐 TS，不放宽任何一侧。
-  printf '%s' "$s" | sed -E \
-    -e 's#/bot[0-9]{5,}:[A-Za-z0-9_-]{8,}#/bot<redacted>#g' \
-    -e 's/\bbot[0-9]{5,}:[A-Za-z0-9_-]{8,}\b/bot<redacted>/g' \
-    -e 's/[0-9]{6,12}:[A-Za-z0-9_-]{30,}/<telegram-token>/g' \
-    -e 's/sk-[A-Za-z0-9_-]{12,}/<api-token>/g' \
-    -e 's/\b(Bearer)[[:space:]]+[A-Za-z0-9._~+/-]{12,}=*/\1 <bearer-token>/g' \
-    -e 's/([?&](api_key|apikey|access_token|token|key)=)[^&[:space:]\"\x27<>]{6,}/\1<token>/gI'
+  # R2989/R2999（D3）：第三方 token 与 Telegram bot token 形状走共享
+  # redact-lib.sh 的六条规则（与 sessions 侧 log-safe.ts 的 redactSecrets()
+  # 及公开 CI 日志同口径），不再在本脚本里维护第二份正则。
+  printf '%s' "$s" | redact_secret_shapes
 }
 
 # Send with retries through one token. Returns 0 only on Telegram ok=true.

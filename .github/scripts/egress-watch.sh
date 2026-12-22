@@ -51,9 +51,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # end and relay the whole CI round (that was the 2-3 minute restart storm).
 # shellcheck source=rollover-pending.sh
 . "$SCRIPT_DIR/rollover-pending.sh"
-# R3996: watchdog defaults/normalization live in a single pure helper.
+# R3032/R4013: watchdog defaults/normalization and shared log redaction rules
+# live in single-source helpers.
 # shellcheck source=watchdog-config-lib.sh
 . "$SCRIPT_DIR/watchdog-config-lib.sh"
+# shellcheck source=redact-lib.sh
+. "$SCRIPT_DIR/redact-lib.sh"
 
 LOG="${1:?usage: egress-watch.sh <run-log> [proxy-log] [plugin-log]}"
 PROXY_LOG="${2:-$EGRESS_STATE_DIR/proxy.log}"
@@ -169,25 +172,13 @@ selected_egress=""
 selected_direct_ip=""
 selected_preflight="unknown"
 
-# R2668: watch.log is printed into the world-readable public CI log by
-# run-opencode.sh. Shorten session/message ids and mask token-shaped values at
-# the source too, so any future reader of watch.log is safe by default.
+# R2668/R3032/R4013: watch.log is printed into the world-readable public CI
+# log by run-opencode.sh. Shorten session/message ids and mask token-shaped
+# values at the source too, so any future reader of watch.log is safe by
+# default. The rules are shared with run-opencode.sh and tg-notify.sh through
+# redact-lib.sh; this wrapper keeps the original caller-facing name.
 redact_watch() {
-  sed -E \
-    -e 's#(/bot)[0-9]{8,10}:[A-Za-z0-9_-]{30,}#\1<telegram-token>#g' \
-    -e 's/(^|[^0-9A-Za-z_])[0-9]{8,10}:[A-Za-z0-9_-]{30,}/\1<telegram-token>/g' \
-    -e 's/(^|[^0-9A-Za-z_])bot[0-9]{8,10}:[A-Za-z0-9_-]{30,}/\1bot<telegram-token>/g' \
-    -e 's/(Bearer[[:space:]]+)[A-Za-z0-9._-]+/\1<redacted>/g' \
-    -e 's/(ses_[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+/\1…/g' \
-    -e 's/(msg_[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+/\1…/g' \
-    -e 's#/bot[0-9]{5,}:[A-Za-z0-9_-]{8,}#/bot<redacted>#g' \
-    -e 's/\bbot[0-9]{5,}:[A-Za-z0-9_-]{8,}\b/bot<redacted>/g' \
-    -e 's/[0-9]{6,12}:[A-Za-z0-9_-]{30,}/<telegram-token>/g' \
-    -e 's/sk-[A-Za-z0-9_-]{12,}/<api-token>/g' \
-    -e 's/\b(Bearer)[[:space:]]+[A-Za-z0-9._~+/-]{12,}=*/\1 <bearer-token>/g' \
-    -e 's/([?&](api_key|apikey|access_token|token|key)=)[^&[:space:]"\x27<>]{6,}/\1<token>/gI'
-# R3032（D3）：上面六条与 tg-notify.sh 的 redact_notify_text 逐字同源。
-# watch.log 会被公开 CI 日志整段搬运，第三方 token 不能再走旧窄口径。
+  redact_log_shapes
 }
 log() { printf '%s %s\n' "$(egress_iso)" "$*" | redact_watch >> "$WATCH_LOG"; }
 
