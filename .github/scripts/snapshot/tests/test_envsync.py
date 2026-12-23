@@ -62,6 +62,7 @@ class EnvSyncTest(unittest.TestCase):
             "ENV_SNAPSHOT_ALLOW_PUBLIC": "1",
             "SESSIONS_REPO": "fake/repo",
             "SNAPSHOT_DISABLE_ENV_SYNC": "1",
+            "SNAPSHOT_RETRY_SLEEP_SCALE": "0",
         }
         with mock.patch.dict(os.environ, self.env, clear=False):
             self.cfg = Config.from_env()

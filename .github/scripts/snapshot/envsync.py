@@ -26,6 +26,7 @@ from .util import (
     gh_json,
     log,
     remove_tree,
+    retry_delay,
     run,
     warn,
 )
@@ -261,7 +262,7 @@ def prepare(cfg: Config, known: BranchInfo | None = None) -> tuple[Path, BranchI
             last = exc
             warn(f"env-sync clone attempt {attempt} failed: {exc}")
             if attempt < cfg.clone_attempts:
-                time.sleep(3 * attempt)
+                time.sleep(retry_delay(3.0, attempt))
     remove_tree(dest)
     raise SnapshotError(f"env-sync clone failed: {last}")
 

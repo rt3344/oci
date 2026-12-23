@@ -39,6 +39,7 @@ from .util import (
     log,
     remove_tree,
     require_space,
+    retry_delay,
     run,
     sha256_file,
     warn,
@@ -360,7 +361,7 @@ class ReleaseStore:
             except Exception as exc:  # noqa: BLE001 - bounded retry
                 last = exc
                 if attempt < 3:
-                    time.sleep(1.5 * attempt)
+                    time.sleep(retry_delay(1.5, attempt))
         raise SnapshotError(f"bulk manifest download failed after 3 attempts: {last}")
 
     def valid_manifests(self, limit: int = 4) -> list[Manifest]:
@@ -435,7 +436,7 @@ class ReleaseStore:
             except Exception as exc:  # noqa: BLE001 - bounded retry
                 last = exc
                 if attempt < 3:
-                    time.sleep(1.5 * attempt)
+                    time.sleep(retry_delay(1.5, attempt))
         raise SnapshotError(f"download {name} failed after 3 attempts: {last}")
 
     def _section_fetch_plan(self, section: Section) -> tuple[dict[str, Part], str, int]:
@@ -714,7 +715,7 @@ class ReleaseStore:
                 last = exc
                 if attempt < 3:
                     warn(f"upload attempt {attempt}/3 failed: {exc}")
-                    time.sleep(2 * attempt)
+                    time.sleep(retry_delay(2.0, attempt))
         raise SnapshotError(f"upload failed after 3 attempts: {last}")
 
     def _verify_remote_sizes(self, paths: Sequence[Path]) -> None:

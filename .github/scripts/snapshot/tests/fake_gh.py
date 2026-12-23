@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -S
 """Offline `gh` stand-in used by the snapshot tests.
 
 The snapshot code talks to GitHub only through `gh release ...` and
@@ -8,37 +8,42 @@ temporary directory.  Set FAKE_GH_STATE to the directory that holds it.
 Layout:
     $FAKE_GH_STATE/registry.json          {"next_id": N, "releases": {"repo/tag": id}}
     $FAKE_GH_STATE/assets/<repo>/<tag>/<asset>
+
+R4020: this runs once per fake GitHub call, so keep startup lean: no site
+initialization (shebang `-S`), no pathlib/shutil, and only the stdlib modules
+actually needed.  Behavior is identical to the earlier Python version.
 """
 from __future__ import annotations
 
 import fnmatch
 import json
 import os
-import shutil
 import sys
 import time
-from pathlib import Path
 
 
-def state_root() -> Path:
+def state_root() -> str:
     root = os.environ.get("FAKE_GH_STATE")
     if not root:
         print("fake gh: FAKE_GH_STATE is not set", file=sys.stderr)
         raise SystemExit(2)
-    return Path(root)
+    return root
 
 
-def registry_path() -> Path:
-    return state_root() / "registry.json"
+def registry_path() -> str:
+    return os.path.join(state_root(), "registry.json")
 
 
 def load_registry() -> dict:
     path = registry_path()
-    if not path.is_file():
+    if not os.path.isfile(path):
         return {"next_id": 1, "releases": {}}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
     except Exception:
+        data = {}
+    if not isinstance(data, dict):
         data = {}
     data.setdefault("next_id", 1)
     data.setdefault("releases", {})
@@ -47,14 +52,26 @@ def load_registry() -> dict:
 
 def save_registry(data: dict) -> None:
     path = registry_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".tmp{os.getpid()}")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = path + f".tmp{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(data, indent=2) + "\n")
     os.replace(tmp, path)
 
 
-def assets_dir(repo: str, tag: str) -> Path:
-    return state_root() / "assets" / repo.replace("/", "__") / tag
+def assets_dir(repo: str, tag: str) -> str:
+    return os.path.join(state_root(), "assets", repo.replace("/", "__"), tag)
+
+
+def copy_file(src: str, dst: str) -> None:
+    with open(src, "rb") as rf, open(dst, "wb") as wf:
+        while True:
+            chunk = rf.read(1 << 20)
+            if not chunk:
+                break
+            wf.write(chunk)
 
 
 def ensure_release(repo: str, tag: str) -> int:
@@ -66,7 +83,7 @@ def ensure_release(repo: str, tag: str) -> int:
     data["releases"][key] = rid
     data["next_id"] = rid + 1
     save_registry(data)
-    assets_dir(repo, tag).mkdir(parents=True, exist_ok=True)
+    os.makedirs(assets_dir(repo, tag), exist_ok=True)
     return rid
 
 
@@ -91,15 +108,16 @@ def repo_from_args(args: list[str]) -> str:
 def asset_items(repo: str, tag: str) -> list[dict]:
     folder = assets_dir(repo, tag)
     out: list[dict] = []
-    if not folder.is_dir():
+    if not os.path.isdir(folder):
         return out
-    for path in sorted(folder.iterdir()):
-        if not path.is_file():
+    for name in sorted(os.listdir(folder)):
+        path = os.path.join(folder, name)
+        if not os.path.isfile(path):
             continue
-        st = path.stat()
+        st = os.stat(path)
         out.append(
             {
-                "name": path.name,
+                "name": name,
                 "size": st.st_size,
                 "id": st.st_ino % 1_000_000_000,
                 "created_at": time.strftime(
@@ -192,7 +210,7 @@ def cmd_release(args: list[str], repo: str) -> int:
         tag = args[0]
         ensure_release(repo, tag)
         folder = assets_dir(repo, tag)
-        folder.mkdir(parents=True, exist_ok=True)
+        os.makedirs(folder, exist_ok=True)
         fail_glob = os.environ.get("FAKE_GH_FAIL_UPLOAD", "")
         i = 1
         while i < len(args):
@@ -203,16 +221,16 @@ def cmd_release(args: list[str], repo: str) -> int:
             if value.startswith("-"):
                 i += 1
                 continue
-            src = Path(value)
-            if not src.is_file():
-                print(f"fake gh: no such file {src}", file=sys.stderr)
+            if not os.path.isfile(value):
+                print(f"fake gh: no such file {value}", file=sys.stderr)
                 return 1
-            if fail_glob and fnmatch.fnmatch(src.name, fail_glob):
-                print(f"fake gh: injected upload failure for {src.name}", file=sys.stderr)
+            name = os.path.basename(value)
+            if fail_glob and fnmatch.fnmatch(name, fail_glob):
+                print(f"fake gh: injected upload failure for {name}", file=sys.stderr)
                 return 1
-            tmp = folder / f".{src.name}.tmp{os.getpid()}"
-            shutil.copyfile(src, tmp)
-            os.replace(tmp, folder / src.name)
+            tmp = os.path.join(folder, f".{name}.tmp{os.getpid()}")
+            copy_file(value, tmp)
+            os.replace(tmp, os.path.join(folder, name))
             i += 1
         return 0
     if action == "download":
@@ -232,37 +250,43 @@ def cmd_release(args: list[str], repo: str) -> int:
                 continue
             i += 1
         folder = assets_dir(repo, tag)
-        if not folder.is_dir() or not dest:
+        if not os.path.isdir(folder) or not dest:
             print("fake gh: release not found", file=sys.stderr)
             return 1
         if pattern == "snapshot.*.json" and os.environ.get("FAKE_GH_FAIL_BULK") == "1":
             # Emulate a bulk transfer that dies mid-file: stage a truncated
             # newest manifest, then fail.  The caller must not parse it.
-            dest_path = Path(dest)
-            dest_path.mkdir(parents=True, exist_ok=True)
+            os.makedirs(dest, exist_ok=True)
             names = sorted(
-                p.name for p in folder.iterdir() if p.is_file() and fnmatch.fnmatch(p.name, pattern)
+                name
+                for name in os.listdir(folder)
+                if os.path.isfile(os.path.join(folder, name))
+                and fnmatch.fnmatch(name, pattern)
             )
             if names:
-                (dest_path / names[-1]).write_text("{truncated", encoding="utf-8")
+                with open(os.path.join(dest, names[-1]), "w", encoding="utf-8") as fh:
+                    fh.write("{truncated")
             print("fake gh: injected bulk manifest failure", file=sys.stderr)
             return 1
-        dest_path = Path(dest)
-        dest_path.mkdir(parents=True, exist_ok=True)
-        names = [p.name for p in folder.iterdir() if p.is_file()]
-        selected = [n for n in names if fnmatch.fnmatch(n, pattern or "*")]
+        os.makedirs(dest, exist_ok=True)
+        selected = [
+            name
+            for name in os.listdir(folder)
+            if os.path.isfile(os.path.join(folder, name))
+            and fnmatch.fnmatch(name, pattern or "*")
+        ]
         if not selected:
             print(f"fake gh: no asset matches {pattern!r}", file=sys.stderr)
             return 1
         for name in selected:
-            shutil.copyfile(folder / name, dest_path / name)
+            copy_file(os.path.join(folder, name), os.path.join(dest, name))
         return 0
     if action == "delete-asset":
         tag = args[0]
         name = args[1]
-        path = assets_dir(repo, tag) / name
+        path = os.path.join(assets_dir(repo, tag), name)
         try:
-            path.unlink()
+            os.unlink(path)
         except FileNotFoundError:
             print(f"fake gh: no asset {name}", file=sys.stderr)
             return 1

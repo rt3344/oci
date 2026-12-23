@@ -394,7 +394,11 @@ fi
 # R2797: do not chain a rollover from the synthetic 429 produced by the previous
 # rollover's seed prompt. Legacy evidence (no explicit userInitiated) keeps the
 # old behavior: it may still switch. A real-user 429 (user=true) always may.
-if [ -d "$SEED_DIR" ] && [ "$CANDIDATE_N" -gt 0 ]; then
+# R4020: an empty seed directory cannot suppress any candidate. Skipping the
+# round-trip here avoids three jq processes on every normal rollover writer
+# invocation while keeping the exact filter when seed markers exist.
+if [ -d "$SEED_DIR" ] && [ "$CANDIDATE_N" -gt 0 ] \
+   && compgen -G "$SEED_DIR/*.json" >/dev/null; then
   _NOW_MS=$(date +%s%3N)
   _FILTERED_TSV=""
   while IFS=$'\t' read -r _sid _first _user _known _cont _defer; do

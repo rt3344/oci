@@ -51,6 +51,25 @@ def which(name: str) -> str | None:
     return shutil.which(name)
 
 
+def retry_delay(seconds: float, attempt: int = 1) -> float:
+    """Return the bounded-retry backoff, optionally scaled for offline tests.
+
+    Production keeps the full backoff (scale 1).  Tests that exercise the
+    failure paths can set SNAPSHOT_RETRY_SLEEP_SCALE=0 so retry counts and
+    error handling stay identical without paying real sleep time.
+    """
+    scale = 1.0
+    raw = os.environ.get("SNAPSHOT_RETRY_SLEEP_SCALE", "")
+    if raw:
+        try:
+            parsed = float(raw)
+        except ValueError:
+            parsed = -1.0
+        if parsed >= 0.0:
+            scale = parsed
+    return float(seconds) * max(0, int(attempt)) * scale
+
+
 _GITHUB_HOSTS = frozenset({"github.com", "www.github.com"})
 _SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 

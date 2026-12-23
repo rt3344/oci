@@ -36,7 +36,7 @@ def _run_one(test_id: str):
             # parallel method its own state dir so same-tag builds cannot race.
             env["SNAPSHOT_STATE_DIR"] = os.path.join(td, "state")
             proc = subprocess.run(
-                [sys.executable, "-m", "unittest", "-v", test_id],
+                [sys.executable, "-S", "-m", "unittest", "-v", test_id],
                 capture_output=True,
                 text=True,
                 timeout=240,

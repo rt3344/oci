@@ -129,8 +129,18 @@ for sid, msgs in by.items():
 PY
 }
 
+# R4020: tests can pin the host pid set (comma-separated, empty = none) so
+# synthetic captures do not scan the developer/runner's live opencode process.
 host_pids() {
   local p cmd
+  if [ -n "${STEP_GAP_HOST_PIDS+x}" ]; then
+    local IFS=','
+    for p in $STEP_GAP_HOST_PIDS; do
+      case "$p" in ''|*[!0-9]*) continue ;; esac
+      printf '%s\n' "$p"
+    done | head -4
+    return 0
+  fi
   for p in $(pgrep -f 'opencode (serve --stdio|--standalone)' 2>/dev/null); do
     [ -r "/proc/$p/cmdline" ] || continue
     cmd=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)

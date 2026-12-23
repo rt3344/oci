@@ -43,6 +43,20 @@ def git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 class RefreshFingerprintsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        # R4020: create the git fixture once and copy it into each isolated tmp.
+        cls._fixture_tmp = Path(tempfile.mkdtemp(prefix="targets-fixture-"))
+        cls.addClassCleanup(shutil.rmtree, cls._fixture_tmp, True)
+        repo = cls._fixture_tmp / "demo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        (repo / "f.txt").write_text("one\n", encoding="utf-8")
+        git(repo, "add", "f.txt")
+        git(repo, "commit", "-q", "-m", "one")
+        cls._fixture_commit = git_text(repo, "rev-parse", "HEAD")
+
     def setUp(self) -> None:
         self.td = tempfile.TemporaryDirectory()
         self.addCleanup(self.td.cleanup)
@@ -54,13 +68,8 @@ class RefreshFingerprintsTest(unittest.TestCase):
             home=root, sessions_dir=sessions, targets_dir=targets, workspace=root / "ws"
         )
         self.repo = targets / "demo"
-        self.repo.mkdir()
-        git(self.repo, "init", "-q")
-        git(self.repo, "checkout", "-q", "-b", "main")
-        (self.repo / "f.txt").write_text("one\n", encoding="utf-8")
-        git(self.repo, "add", "f.txt")
-        git(self.repo, "commit", "-q", "-m", "one")
-        self.commit_a = git_text(self.repo, "rev-parse", "HEAD")
+        shutil.copytree(self._fixture_tmp / "demo", self.repo)
+        self.commit_a = self._fixture_commit
         index_targets(self.cfg)
         self.assertEqual(load_index(self.cfg)["snapshots"][0]["commit"], self.commit_a)
 
@@ -169,6 +178,27 @@ class RefreshFingerprintsTest(unittest.TestCase):
 class SlimModeGitStateTest(unittest.TestCase):
     """R3120（D6）：slim 模式丢 .git 时，暂存/链接工作树必须回退全量。"""
 
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        # R4020: build the bare origin + pushed repo once; each test copies both
+        # and rewrites origin to its own bare repo path.
+        cls._fixture_tmp = Path(tempfile.mkdtemp(prefix="slim-fixture-"))
+        cls.addClassCleanup(shutil.rmtree, cls._fixture_tmp, True)
+        origin = cls._fixture_tmp / "origin.git"
+        subprocess.run(
+            ["git", "init", "-q", "--bare", "-b", "main", str(origin)],
+            check=True,
+        )
+        repo = cls._fixture_tmp / "demo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        (repo / "f.txt").write_text("one\n", encoding="utf-8")
+        git(repo, "add", "f.txt")
+        git(repo, "commit", "-q", "-m", "one")
+        git(repo, "remote", "add", "origin", str(origin))
+        git(repo, "push", "-q", "-u", "origin", "main")
+
     def setUp(self) -> None:
         self.td = tempfile.TemporaryDirectory()
         self.addCleanup(self.td.cleanup)
@@ -185,20 +215,10 @@ class SlimModeGitStateTest(unittest.TestCase):
         )
         self.targets = targets
         self.origin = root / "origin.git"
-        subprocess.run(["git", "init", "-q", "--bare", str(self.origin)], check=True)
-        subprocess.run(
-            ["git", "-C", str(self.origin), "symbolic-ref", "HEAD", "refs/heads/main"],
-            check=True,
-        )
+        shutil.copytree(self._fixture_tmp / "origin.git", self.origin)
         self.repo = targets / "demo"
-        self.repo.mkdir()
-        git(self.repo, "init", "-q")
-        git(self.repo, "checkout", "-q", "-b", "main")
-        (self.repo / "f.txt").write_text("one\n", encoding="utf-8")
-        git(self.repo, "add", "f.txt")
-        git(self.repo, "commit", "-q", "-m", "one")
-        git(self.repo, "remote", "add", "origin", str(self.origin))
-        git(self.repo, "push", "-q", "-u", "origin", "main")
+        shutil.copytree(self._fixture_tmp / "demo", self.repo)
+        git(self.repo, "remote", "set-url", "origin", str(self.origin))
 
     def _capture_and_restore(self, index: dict, *, expect_error: bool = False) -> None:
         build = Build.create(self.cfg, "r3120")

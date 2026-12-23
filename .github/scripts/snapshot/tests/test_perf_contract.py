@@ -26,10 +26,21 @@ from snapshot import envsync, restore  # noqa: E402
 from snapshot.envsync import BranchInfo  # noqa: E402
 from snapshot.manifest import Part, Section  # noqa: E402
 from snapshot.store import ReleaseStore  # noqa: E402
-from snapshot.util import SnapshotError, defer_remove_tree  # noqa: E402
+from snapshot.util import SnapshotError, defer_remove_tree, retry_delay  # noqa: E402
 
 
 class PerfContractTest(unittest.TestCase):
+    def test_retry_delay_default_and_test_scale_override(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SNAPSHOT_RETRY_SLEEP_SCALE", None)
+            self.assertEqual(retry_delay(1.5, 2), 3.0)
+        with mock.patch.dict(os.environ, {"SNAPSHOT_RETRY_SLEEP_SCALE": "0"}):
+            self.assertEqual(retry_delay(2.0, 1), 0.0)
+        with mock.patch.dict(os.environ, {"SNAPSHOT_RETRY_SLEEP_SCALE": "0.5"}):
+            self.assertEqual(retry_delay(2.0, 2), 2.0)
+        with mock.patch.dict(os.environ, {"SNAPSHOT_RETRY_SLEEP_SCALE": "bad"}):
+            self.assertEqual(retry_delay(1.5, 2), 3.0)
+
     def test_prepare_reuses_known_probe(self) -> None:
         cfg = mock.Mock()
         known = BranchInfo(reason="definitely unavailable")

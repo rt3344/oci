@@ -31,6 +31,9 @@ from snapshot.target_refs import plan_refs  # noqa: E402
 
 CLI = SCRIPTS / "snapshotctl.py"
 FAKE_GH = Path(__file__).resolve().parent / "fake_gh.py"
+# R4020: snapshot modules are stdlib-only; skip site initialization on every
+# CLI invocation (there are hundreds across the end-to-end suite).
+PY = (sys.executable, "-S")
 
 
 def _run(cmd, *, cwd=None, env=None, check=True):
@@ -51,15 +54,46 @@ def _run(cmd, *, cwd=None, env=None, check=True):
 
 
 def _git(repo: Path, *args: str, check: bool = True):
-    return _run(["git", "-C", repo, *args], check=check)
+    env = os.environ.copy()
+    env.setdefault("GIT_AUTHOR_NAME", "snapshot test")
+    env.setdefault("GIT_AUTHOR_EMAIL", "test@example.invalid")
+    env.setdefault("GIT_COMMITTER_NAME", "snapshot test")
+    env.setdefault("GIT_COMMITTER_EMAIL", "test@example.invalid")
+    return _run(["git", "-C", repo, *args], env=env, check=check)
 
 
 class SnapshotFlowTest(unittest.TestCase):
     maxDiff = None
 
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        # R4020: build the alpha/beta repositories once and copy them per test.
+        # The fixture used to spend ~12 git processes in every setUp (36x);
+        # each test still gets its own isolated repos and remote.
+        cls._fixture_tmp = Path(tempfile.mkdtemp(prefix="snap-fixture-"))
+        cls.addClassCleanup(shutil.rmtree, cls._fixture_tmp, True)
+        fixture_home = cls._fixture_tmp / "home"
+        fixture_sessions = cls._fixture_tmp / "sessions"
+        fixture_targets = cls._fixture_tmp / "targets"
+        fixture_home.mkdir(parents=True)
+        fixture_sessions.mkdir()
+        fixture_targets.mkdir()
+        cls._make_home(fixture_home)
+        cls._make_sessions(fixture_sessions)
+        alpha = fixture_targets / "alpha"
+        cls._fixture_alpha_commit = cls._git_repo(alpha)
+        (alpha / "untracked.txt").write_text("alpha untracked\n")
+        beta_remote = cls._fixture_tmp / "beta-origin.git"
+        beta = fixture_targets / "beta"
+        cls._fixture_beta_commit = cls._git_repo(beta, remote=beta_remote)
+        (beta / "untracked.txt").write_text("beta untracked\n")
+
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="snap-test-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        for name in ("home", "sessions", "targets", "beta-origin.git"):
+            shutil.copytree(self._fixture_tmp / name, self.tmp / name)
         self.home = self.tmp / "home"
         self.sessions = self.tmp / "sessions"
         self.targets = self.tmp / "targets"
@@ -69,9 +103,6 @@ class SnapshotFlowTest(unittest.TestCase):
         self.runner_temp = self.tmp / "runner"
         self.bin = self.tmp / "bin"
         for path in (
-            self.home,
-            self.sessions,
-            self.targets,
             self.state,
             self.fake_state,
             self.workspace,
@@ -81,9 +112,16 @@ class SnapshotFlowTest(unittest.TestCase):
             path.mkdir(parents=True, exist_ok=True)
         shutil.copy2(FAKE_GH, self.bin / "gh")
         (self.bin / "gh").chmod(0o755)
-        self._make_home(self.home)
-        self._make_sessions()
-        self._make_targets()
+        self.alpha_commit = self._fixture_alpha_commit
+        self.beta_commit = self._fixture_beta_commit
+        # The copied beta repo still points at the fixture's bare remote.
+        _git(
+            self.targets / "beta",
+            "remote",
+            "set-url",
+            "origin",
+            str(self.tmp / "beta-origin.git"),
+        )
         self.env = os.environ.copy()
         self.env.update(
             {
@@ -99,7 +137,10 @@ class SnapshotFlowTest(unittest.TestCase):
                 "SNAPSHOT_STATE_DIR": str(self.state),
                 "RUNNER_TEMP": str(self.runner_temp),
                 "GITHUB_WORKSPACE": str(self.workspace),
-                "SPLIT_SIZE": "2k",
+                "SPLIT_SIZE": "8k",
+                # Tests exercise failure/retry paths without paying production
+                # backoff sleeps; the retry count and error handling stay real.
+                "SNAPSHOT_RETRY_SLEEP_SCALE": "0",
                 # The workflow exports SNAPSHOT_ENV_FULL_CAPTURE=always for the
                 # production tail.  Tests must not inherit it: the carry/repack
                 # cases below assert the `auto` policy, and inheriting `always`
@@ -116,7 +157,8 @@ class SnapshotFlowTest(unittest.TestCase):
         )
 
     # ---------------------------------------------------------------- fixtures
-    def _make_home(self, home: Path) -> None:
+    @staticmethod
+    def _make_home(home: Path) -> None:
         (home / ".config/opencode/v2lib").mkdir(parents=True)
         (home / ".config/opencode/v2lib/version.ts").write_text(
             'export const BRIDGE_VERSION = "r100";\n'
@@ -128,28 +170,30 @@ class SnapshotFlowTest(unittest.TestCase):
         conn = sqlite3.connect(str(db_dir / "opencode.db"))
         conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, body BLOB)")
         # Random bytes keep the archive above SPLIT_SIZE even after zstd.
-        conn.execute("INSERT INTO messages(body) VALUES (?)", (os.urandom(20000),))
+        # R4020: 12 KiB still produces two env_db parts at SPLIT_SIZE=8k
+        # while avoiding a third upload/verify round on every publish.
+        conn.execute("INSERT INTO messages(body) VALUES (?)", (os.urandom(12000),))
         conn.commit()
         conn.close()
 
-    def _make_sessions(self) -> None:
+    @staticmethod
+    def _make_sessions(sessions: Path) -> None:
         for name in ("state", "tasks", "sessions"):
-            folder = self.sessions / name
+            folder = sessions / name
             folder.mkdir(parents=True)
             (folder / "item.json").write_text(json.dumps({"name": name}) + "\n")
-        (self.sessions / "loop-state.md").write_text("loop state\n")
-        code = self.sessions / "opencode/config/v2lib"
+        (sessions / "loop-state.md").write_text("loop state\n")
+        code = sessions / "opencode/config/v2lib"
         code.mkdir(parents=True)
         (code / "version.ts").write_text('export const BRIDGE_VERSION = "r100";\n')
 
-    def _git_repo(self, path: Path, *, remote: Path | None = None) -> str:
+    @staticmethod
+    def _git_repo(path: Path, *, remote: Path | None = None) -> str:
         if remote is None:
             _run(["git", "init", "-q", "-b", "main", path])
         else:
             _run(["git", "init", "-q", "--bare", remote])
             _run(["git", "clone", "-q", str(remote), str(path)])
-        _git(path, "config", "user.email", "test@example.invalid")
-        _git(path, "config", "user.name", "snapshot test")
         (path / "tracked.txt").write_text("hello\n")
         (path / "big.txt").write_text("y" * 30000)
         _git(path, "add", "-A")
@@ -158,21 +202,12 @@ class SnapshotFlowTest(unittest.TestCase):
             _git(path, "push", "-q", "-u", "origin", "HEAD")
         return _git(path, "rev-parse", "HEAD").stdout.strip()
 
-    def _make_targets(self) -> None:
-        alpha = self.targets / "alpha"
-        self.alpha_commit = self._git_repo(alpha)
-        (alpha / "untracked.txt").write_text("alpha untracked\n")
-        beta_remote = self.tmp / "beta-origin.git"
-        beta = self.targets / "beta"
-        self.beta_commit = self._git_repo(beta, remote=beta_remote)
-        (beta / "untracked.txt").write_text("beta untracked\n")
-
     # --------------------------------------------------------------- utilities
     def run_cli(self, *args: str, extra_env: dict[str, str] | None = None):
         env = dict(self.env)
         if extra_env:
             env.update(extra_env)
-        return _run([sys.executable, CLI, *args], cwd=self.tmp, env=env, check=False)
+        return _run([*PY, CLI, *args], cwd=self.tmp, env=env, check=False)
 
     def _add_local_branch(self, repo: Path, name: str = "keep-local") -> str:
         branch = _git(repo, "symbolic-ref", "--short", "HEAD").stdout.strip()
@@ -200,8 +235,9 @@ class SnapshotFlowTest(unittest.TestCase):
         return out
 
     def publish(self, *extra: str, extra_env: dict[str, str] | None = None):
-        proc = self.run_cli("save-workspace", extra_env=extra_env)
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        # R3259/R4020: snapshot's targets worker builds/refreshes the index
+        # itself, so the test helper no longer pays a redundant save-workspace
+        # CLI pass before every publish.  save-workspace keeps its own test.
         proc = self.run_cli("snapshot", *extra, extra_env=extra_env)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         return proc
@@ -232,7 +268,7 @@ class SnapshotFlowTest(unittest.TestCase):
         for section in ("env", "env_db", "targets", "records"):
             self.assertIn(section, manifest)
             self.assertGreaterEqual(len(manifest[section]["parts"]), 1, section)
-        # SPLIT_SIZE=2k must have produced multiple objects for the database,
+        # SPLIT_SIZE=8k must have produced multiple objects for the database,
         # home, targets and records.
         self.assertGreater(len(manifest["env_db"]["parts"]), 1)
         self.assertGreater(len(manifest["targets"]["parts"]), 1)
@@ -245,7 +281,7 @@ class SnapshotFlowTest(unittest.TestCase):
         restore_env = dict(self.env)
         restore_env["HOME"] = str(restored_home)
         restore_env["TARGETS_DIR"] = str(restored_targets)
-        proc = _run([sys.executable, CLI, "restore-env"], cwd=self.tmp, env=restore_env, check=False)
+        proc = _run([*PY, CLI, "restore-env"], cwd=self.tmp, env=restore_env, check=False)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(
             (restored_home / "notes.txt").read_text(), "state from the previous run\n"
@@ -255,7 +291,7 @@ class SnapshotFlowTest(unittest.TestCase):
         self.assertTrue(db.is_file())
         conn = sqlite3.connect(str(db))
         try:
-            self.assertEqual(conn.execute("SELECT length(body) FROM messages").fetchone()[0], 20000)
+            self.assertEqual(conn.execute("SELECT length(body) FROM messages").fetchone()[0], 12000)
             self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
         finally:
             conn.close()
@@ -267,7 +303,7 @@ class SnapshotFlowTest(unittest.TestCase):
         scripts = self.workspace / ".github/scripts"
         scripts.mkdir(parents=True, exist_ok=True)
         shutil.copy2(SCRIPTS / "fetch-asset.sh", scripts / "fetch-asset.sh")
-        proc = _run([sys.executable, CLI, "restore-targets"], cwd=self.tmp, env=restore_env, check=False)
+        proc = _run([*PY, CLI, "restore-targets"], cwd=self.tmp, env=restore_env, check=False)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         restore_out = proc.stdout + proc.stderr
         self.assertIn("streaming extract", restore_out)
@@ -887,7 +923,7 @@ class SnapshotFlowTest(unittest.TestCase):
         restored_targets.mkdir()
         env = dict(self.env)
         env["TARGETS_DIR"] = str(restored_targets)
-        proc = _run([sys.executable, CLI, "restore-targets"], cwd=self.tmp, env=env, check=False)
+        proc = _run([*PY, CLI, "restore-targets"], cwd=self.tmp, env=env, check=False)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         restored = restored_targets / "alpha"
         self.assertEqual(
@@ -945,7 +981,7 @@ class SnapshotFlowTest(unittest.TestCase):
         restored_home.mkdir()
         env = dict(self.env)
         env["HOME"] = str(restored_home)
-        proc = _run([sys.executable, CLI, "restore-env"], cwd=self.tmp, env=env, check=False)
+        proc = _run([*PY, CLI, "restore-env"], cwd=self.tmp, env=env, check=False)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(
             (restored_home / "notes.txt").read_text(), "state from the previous run\n"
@@ -1013,7 +1049,7 @@ class SnapshotFlowTest(unittest.TestCase):
         restored_home.mkdir()
         env = dict(self.env)
         env["HOME"] = str(restored_home)
-        proc = _run([sys.executable, CLI, "restore-env"], cwd=self.tmp, env=env, check=False)
+        proc = _run([*PY, CLI, "restore-env"], cwd=self.tmp, env=env, check=False)
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("failed", (proc.stdout + proc.stderr).lower())
 
@@ -1097,6 +1133,7 @@ class LegacyCompatibilityTest(unittest.TestCase):
                 "SNAPSHOT_STATE_DIR": str(self.state),
                 "RUNNER_TEMP": str(self.tmp / "runner"),
                 "GITHUB_WORKSPACE": str(self.workspace),
+                "SNAPSHOT_RETRY_SLEEP_SCALE": "0",
             }
         )
         (self.sessions / "opencode/config/v2lib").mkdir(parents=True)
@@ -1208,7 +1245,7 @@ class LegacyCompatibilityTest(unittest.TestCase):
         }
         (release / "meta.json").write_text(json.dumps(meta) + "\n")
 
-        proc = _run([sys.executable, CLI, "restore-env"], cwd=self.tmp, env=self.env, check=False)
+        proc = _run([*PY, CLI, "restore-env"], cwd=self.tmp, env=self.env, check=False)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(
             (self.home / ".config/opencode/legacy.txt").read_text(), "legacy env\n"
@@ -1219,7 +1256,7 @@ class LegacyCompatibilityTest(unittest.TestCase):
         finally:
             conn.close()
 
-        proc = _run([sys.executable, CLI, "restore-targets"], cwd=self.tmp, env=self.env, check=False)
+        proc = _run([*PY, CLI, "restore-targets"], cwd=self.tmp, env=self.env, check=False)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         restored = self.targets / "legacy-alpha"
         self.assertEqual((restored / "file.txt").read_text(), "legacy target\n")

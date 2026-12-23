@@ -45,7 +45,7 @@ class ManifestBulkTest(unittest.TestCase):
         gh.write_text(
             "#!/usr/bin/env bash\n"
             'printf \'%s\\n\' "$*" >> "$GH_CALL_LOG"\n'
-            f'exec {sys.executable} {FAKE_GH} "$@"\n',
+            f'exec {sys.executable} -S {FAKE_GH} "$@"\n',
             encoding="utf-8",
         )
         gh.chmod(0o755)

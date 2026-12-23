@@ -35,6 +35,9 @@ NOW=$(date +%s%3N)
 
 mkroot() { rm -rf "$H"; mkdir -p "$OC" "$SEEDS"; }
 reg() { fx_tg_bots "$OC" '{"bots":[{"id":"primary"},{"id":"bot6"}]}'; }
+# R4020: build the tiny fixture JSON directly instead of forking jq in every
+# scenario setup.  The values are validated session ids/modes; the writer still
+# parses real JSON files and the assertions below still verify with jq.
 # chat <file> <front> <pinned> [mode] [on|off]
 chat() {
   local file="$1" bot="-" body
@@ -42,10 +45,10 @@ chat() {
     tg-chats-bot6.json) bot="bot6" ;;
     tg-chats.json) bot="-" ;;
   esac
-  body=$(jq -n --arg f "$2" --arg p "$3" --arg m "${4:-}" --arg sw "${5:-on}" \
-    '{front:$f, pinned:$p, halted:[]}
-     + (if $m == "" then {} else {sessionMode:$m} end)
-     + (if $sw == "off" then {rollover429:false} else {} end)')
+  body="{\"front\":\"$2\",\"pinned\":\"$3\",\"halted\":[]"
+  [ -n "${4:-}" ] && body+=",\"sessionMode\":\"$4\""
+  [ "${5:-on}" = "off" ] && body+=",\"rollover429\":false"
+  body+="}"
   fx_tg_chat "$OC" "$bot" "$body"
 }
 # R3784: bridge-written per-session exit assignment (lane 0 = canonical).
@@ -58,12 +61,8 @@ assign() { # assign <file> <sid> <lane> [at]
 }
 # ev <sid> <first> <last> <streak> [user] [cont] [healthy] [run] [egress_ip]
 ev() {
-  jq -n --arg sid "$1" --argjson first "$2" --argjson last "$3" --argjson st "$4" \
-        --argjson u "${5:-false}" --argjson c "${6:-false}" --argjson h "${7:-0}" \
-        --arg run "${8:-$RUNID}" --arg eg "${9:-}" \
-    '{sessions:{($sid):{run:$run, first429At:$first, last429At:$last, streak:$st,
-                        userInitiated:$u, continuation:$c, healthyAt:$h,
-                        egress_ip:$eg}}}' \
+  printf '{"sessions":{"%s":{"run":"%s","first429At":%s,"last429At":%s,"streak":%s,"userInitiated":%s,"continuation":%s,"healthyAt":%s,"egress_ip":"%s"}}}\n' \
+    "$1" "${8:-$RUNID}" "$2" "$3" "$4" "${5:-false}" "${6:-false}" "${7:-0}" "${9:-}" \
     > "$OC/quota-429-evidence.json"
 }
 # ev_keep appends a second session to the evidence file.

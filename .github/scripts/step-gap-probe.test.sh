@@ -15,6 +15,10 @@ trap 'rm -rf "$TD"' EXIT
 # probe matrix only checks their wiring (R3864 covers the path resolution).
 export STEP_GAP_HOST_LOG="$TD/no-host.log"
 export STEP_GAP_PLUGIN_LOG="$TD/no-plugin.log"
+# R4020: capture is deterministic in tests; do not scan the developer/runner's
+# live opencode processes (their /proc thread + socket listing made each
+# synthetic capture depend on host load).  Production keeps pgrep discovery.
+export STEP_GAP_HOST_PIDS=""
 fail=0
 total=0
 ck() {

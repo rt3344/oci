@@ -44,11 +44,11 @@ run_py() {
       # R4009: independent methods run one subprocess per test so the heavy
       # suites use all runner cores while keeping unittest -v output/isolation.
       ( cd "$HERE" && PYTHONPATH="$HERE" SNAPSHOT_STATE_DIR="$state" \
-        python3 snapshot/tests/run_parallel.py "$@" ) > "$PY_TMP/out-$idx" 2>&1 &
+        python3 -S snapshot/tests/run_parallel.py "$@" ) > "$PY_TMP/out-$idx" 2>&1 &
       ;;
     *)
       ( cd "$HERE" && PYTHONPATH="$HERE" SNAPSHOT_STATE_DIR="$state" \
-        python3 -m unittest -v "$@" ) > "$PY_TMP/out-$idx" 2>&1 &
+        python3 -S -m unittest -v "$@" ) > "$PY_TMP/out-$idx" 2>&1 &
       ;;
   esac
   PY_PIDS[$idx]=$!

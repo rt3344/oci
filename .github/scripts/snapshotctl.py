@@ -61,6 +61,7 @@ from snapshot.util import (  # noqa: E402
     log,
     remove_tree,
     require_tools,
+    retry_delay,
     sha256_bytes,
     warn,
     which,
@@ -228,7 +229,7 @@ def _run_env_sync(cfg: Config) -> bool:
             for line in last.splitlines()[-6:]:
                 print(f"  env-sync: {line}", flush=True)
         if attempt == 1:
-            time.sleep(2)
+            time.sleep(retry_delay(2.0))
     return False
 
 

@@ -27,6 +27,10 @@ H="$tmp/home"
 OC="$H/.config/opencode"
 
 unset ROLLOVER_ON_429 LOOP_CTL_PATH HALT_RELEASE_PATH ROLLOVER_REQUEST_DIR ROLLOVER_SEED_DIR ROLLOVER_SEED_DOA_WINDOW_MS
+# R4020: source the library once; each probe still runs in its own command
+# substitution subshell so state and environment changes cannot leak between
+# cases, without spawning a fresh bash + source per call.
+. "$LIB"
 
 reset() { rm -rf "$H"; mkdir -p "$OC/rollover-requests" "$OC/rollover-seeds"; }
 json() {
@@ -47,6 +51,8 @@ assign() { # assign <file> <sid> <lane> [at]
 }
 
 # chat <target-file> <front> <pinned> <halted-json> [off|on] [mode]
+# R4020: write the small fixture JSON directly; callers still exercise the
+# real library readers against real files.
 chat_to() {
   local file="$1" front="$2" pinned="$3" halted="$4" sw="${5:-on}" mode="${6:-}"
   local bot="-" body
@@ -54,11 +60,10 @@ chat_to() {
     tg-chats-bot6.json) bot="bot6" ;;
     tg-chats.json) bot="-" ;;
   esac
-  body=$(jq -n --arg f "$front" --arg p "$pinned" --argjson h "$halted" \
-        --arg sw "$sw" --arg m "$mode" '
-    {front:$f, pinned:$p, halted:$h}
-    + (if $sw == "off" then {rollover429:false} else {} end)
-    + (if $m == "" then {} else {sessionMode:$m} end)')
+  body="{\"front\":\"$front\",\"pinned\":\"$pinned\",\"halted\":$halted"
+  [ "$sw" = "off" ] && body+=",\"rollover429\":false"
+  [ -n "$mode" ] && body+=",\"sessionMode\":\"$mode\""
+  body+="}"
   fx_tg_chat "$OC" "$bot" "$body"
 }
 chat() { chat_to tg-chats.json "$@"; }
@@ -67,7 +72,7 @@ both_bots() { json tg-bots.json '{"bots":[{"id":"primary"},{"id":"bot6"}]}'; }
 
 out=""; rc=0
 call() {
-  out=$(HOME="$H" bash -c '. "$0"; "$@"' "$LIB" "$@" 2>/dev/null)
+  out=$(HOME="$H" "$@" 2>/dev/null)
   rc=$?
 }
 
@@ -145,7 +150,7 @@ expect 0 "unbound session mode does not change ownership" rollover_sid_actionabl
 # --- actionable: requests -------------------------------------------------
 REQ="$OC/rollover-requests"
 NOW_MS=$(date +%s%3N)
-fresh() { jq -n --argjson ts "$NOW_MS" --arg sid "$1" '{ts:$ts, sid:$sid}' > "$REQ/$1.json"; }
+fresh() { printf '{"ts":%s,"sid":"%s"}\n' "$NOW_MS" "$1" > "$REQ/$1.json"; }
 
 reset; both_bots; chat ses_A "" '[]'
 expect 1 "a missing request file is not actionable" rollover_request_actionable "$REQ/ses_A.json"
@@ -273,8 +278,7 @@ expect 0 "sid_owner_halted follows the resolved owner" sid_owner_halted ses_A
 SEED="$OC/rollover-seeds"
 seed() { # seed <sid> <at> <attempts> <sid-field>
   local at="$2" att="${3:-0}" sf="${4:-$1}"
-  jq -n --arg sid "$sf" --argjson at "$at" --argjson att "$att" \
-    '{sid:$sid, at:$at, attempts:$att}' > "$SEED/$1.json"
+  printf '{"sid":"%s","at":%s,"attempts":%s}\n' "$sf" "$at" "$att" > "$SEED/$1.json"
 }
 reset; both_bots; chat ses_S "" '[]'
 seed ses_S "$NOW_MS" 0
