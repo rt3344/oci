@@ -365,13 +365,83 @@ out=$(run_rb check --now 136000 2>&1)
 eq "multi-interval capacity returns at next_at" "$(field "$out" available)" "true"
 eq "multi-interval remaining at next_at is 5400s" "$(field "$out" remaining)" "5400"
 
-# old intervals whose debt fully decayed before the next event are dropped.
+# R4033: idle beyond full recovery becomes accumulated credit; historical
+# anchors must be kept so the credit is not lost.
 reset_case
 set_state 'old:1:100;keep:60000:61000'
 out=$(run_rb check --now 62000 2>&1)
-eq "fully decayed intervals are dropped from the ledger" "$(field "$out" ledger)" "keep:60000:61000"
-eq "pruning leaves only still-live usage" "$(field "$out" used)" "800"
-eq "pruned ledger remaining is 4600s" "$(field "$out" remaining)" "4600"
+eq "long idle keeps historical anchors needed for accumulated credit" \
+  "$(field "$out" ledger)" "old:1:100;keep:60000:61000"
+eq "used reports net delta (negative means accumulated surplus)" \
+  "$(field "$out" used)" "-5100"
+eq "idle beyond full recovery accumulates to 10500s" \
+  "$(field "$out" remaining)" "10500"
+eq "accumulated balance is available for auto start" \
+  "$(field "$out" available)" "true"
+eq "accumulated balance reports next_at zero" \
+  "$(field "$out" next_at)" "0"
+
+# --- R4033: unbounded account accumulation vs per-round cap --------------
+reset_case
+DIV=10
+set_state 'x:100000:101000'
+out=$(run_rb check --now 200000 2>&1)
+eq "R4033: long idle surplus exceeds the per-round limit" \
+  "$(field "$out" remaining)" "14400"
+eq "R4033: surplus balance reports negative used (credit)" \
+  "$(field "$out" used)" "-9000"
+eq "R4033: surplus balance is available for auto start" \
+  "$(field "$out" available)" "true"
+out=$(run_rb reserve --now 200000 --token cap 2>&1); rc=$?
+eq "R4033: reserve with surplus succeeds" "$rc" "0"
+eq "R4033: reserve caps single-round allowance at limit" \
+  "$(field "$out" allowance)" "5400"
+eq "R4033: reserve leaves surplus balance in the account" \
+  "$(field "$out" remaining)" "8400"
+eq "R4033: reserve keeps exact prior interval plus capped gross reservation" \
+  "$(field "$out" ledger)" "x:100000:101000;cap:200000:206000"
+
+# A day of idle adds 8640s at divisor 10, and a second day keeps accumulating
+# without any capacity cap.
+reset_case
+DIV=10
+set_state 'x:100000:101000'
+out=$(run_rb check --now 187400 2>&1)
+eq "R4033: one idle day adds 8640s above the recovered balance" \
+  "$(field "$out" remaining)" "13140"
+out=$(run_rb check --now 273800 2>&1)
+eq "R4033: second idle day keeps accumulating without cap" \
+  "$(field "$out" remaining)" "21780"
+
+# More than 12 entries fold completed old intervals into an equivalent _carry
+# anchor (earliest start + total duration); balance stays exact.
+reset_case
+DIV=10
+state13=""
+for _i in $(seq 1 13); do
+  _s=$((_i * 100)); _e=$((_s + 60))
+  state13="${state13:+$state13;}t${_i}:${_s}:${_e}"
+done
+set_state "$state13"
+out=$(run_rb check --now 200000 2>&1)
+eq "R4033: >12 ledger entries fold into a single _carry anchor" \
+  "$(field "$out" ledger)" "_carry:100:880"
+eq "R4033: folded carry preserves the exact remaining balance" \
+  "$(field "$out" remaining)" "24610"
+eq "R4033: folded carry preserves negative used credit" \
+  "$(field "$out" used)" "-19210"
+
+# Current finalize token family is excluded from folding so retries are
+# idempotent.
+reset_case
+DIV=10
+set_state "$state13"
+out=$(run_rb finalize --now 200000 --token fresh --intervals "199000:199087" 2>&1)
+eq "R4033: finalize folds old entries but keeps current token" \
+  "$(field "$out" ledger)" "_carry:100:880;fresh:199000:199087"
+out=$(run_rb finalize --now 200000 --token fresh --intervals "199000:199087" 2>&1)
+eq "R4033: repeated finalize of same token is idempotent" \
+  "$(field "$out" ledger)" "_carry:100:880;fresh:199000:199087"
 
 # --- multiple measured OpenCode intervals (hot-switch attempts) --------------
 reset_case
@@ -382,6 +452,60 @@ eq "multi-interval finalize sums active durations" "$(field "$out" active_second
 eq "multi-interval finalize charges only active time net of recovery" "$(field "$out" used)" "410"
 eq "multi-interval finalize persists both measured intervals as token.1/token.2" \
   "$(field "$out" ledger)" "multi:400000:400300;multi.2:400600:400800"
+
+# --- R4039: self-relay mode for early-ended rounds --------------------------
+reset_case
+DIV=8
+run_rb reserve --now 100000 --token early >/dev/null 2>&1
+out=$(run_rb finalize --now 100088 --token early --intervals "100000:100087" 2>&1); rc=$?
+eq "R4039: early-stop finalize succeeds" "$rc" "0"
+eq "R4039: early-stop finalize records 87s active" "$(field "$out" active_seconds)" "87"
+eq "R4039: early-stop only consumes 76s net" "$(field "$out" used)" "76"
+eq "R4039: early-stop leaves 5324s remaining" "$(field "$out" remaining)" "5324"
+eq "R4039: cold auto availability stays false below 90m" "$(field "$out" available)" "false"
+eq "R4039: cold auto next_at waits for full recovery" "$(field "$out" next_at)" "100696"
+eq "R4039: self_relay_available is true at 5324s" "$(field "$out" self_relay_available)" "true"
+eq "R4039: self_relay_min_start reuses user threshold (1800s)" "$(field "$out" self_relay_min_start)" "1800"
+out=$(run_rb reserve --mode relay --now 100088 --token rel 2>&1); rc=$?
+eq "R4039: relay reserve succeeds immediately" "$rc" "0"
+eq "R4039: relay reserve reports start_mode=relay" "$(field "$out" start_mode)" "relay"
+eq "R4039: relay reserve grants min(remaining, limit)" "$(field "$out" allowance)" "5324"
+eq "R4039: relay reserve deadline offset scales from allowance" "$(field "$out" deadline_offset)" "5947"
+eq "R4039: relay reserve appends worst-case gross reservation" \
+  "$(field "$out" ledger)" "early:100000:100087;rel:100088:106172"
+
+# 1800s exactly allows self-relay; 1799s holds until gradual recovery.
+reset_case
+DIV=10
+set_state 'x:100000:104000'
+out=$(run_rb check --mode relay --now 104000 2>&1)
+eq "R4039: relay mode allows exactly 1800s remaining" "$(field "$out" available)" "true"
+eq "R4039: relay mode reports min_start=1800" "$(field "$out" min_start)" "1800"
+eq "R4039: auto mode still reports 1800s below cold threshold" \
+  "$(run_rb check --mode auto --now 104000 2>&1 | sed -n 's/^available=//p')" "false"
+out=$(run_rb check --mode relay --now 103990 2>&1)
+eq "R4039: relay mode holds at 1799s remaining" "$(field "$out" available)" "false"
+eq "R4039: relay mode reports 1799s remaining" "$(field "$out" remaining)" "1799"
+eq "R4039: relay mode next_at recovers to 1800s" "$(field "$out" next_at)" "104000"
+
+# Full 90m round leaves only the 120s tail margin: no self-relay.
+reset_case
+run_rb reserve --now 100000 --token full >/dev/null 2>&1
+out=$(run_rb finalize --now 105866 --token full --intervals "100000:105866" 2>&1)
+eq "R4039: full round leaves 120s tail margin" "$(field "$out" remaining)" "120"
+eq "R4039: tail margin cannot self-relay" "$(field "$out" self_relay_available)" "false"
+
+# self_relay_min_start = min(user_min, auto_min); no new repository variable.
+reset_case
+LIMIT=5400 DIV=10 MARGIN=120 AUTO_MIN=3600 USER_MIN=5000
+out=$(run_rb check --mode relay --now 100000 2>&1)
+eq "R4039: relay threshold takes min(user_min, auto_min)" \
+  "$(field "$out" self_relay_min_start)" "3600"
+reset_case
+LIMIT=5400 DIV=10 MARGIN=120 AUTO_MIN=1000 USER_MIN=1800
+out=$(run_rb check --mode relay --now 100000 2>&1)
+eq "R4039: relay threshold follows lower auto_min too" \
+  "$(field "$out" self_relay_min_start)" "1000"
 
 # --- custom limit/divisor/margin/thresholds ---------------------------------
 reset_case
@@ -619,7 +743,8 @@ checks.append(('iterate declares start_source choice input (user/auto, default u
                and '          - auto' in ss
                and 'default: user' in ss))
 checks.append(('iterate derives start mode from event + start_source, failing closed to auto',
-               "CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.start_source != 'auto' && 'user' || 'auto' }}" in wf))
+               "CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.start_source != 'auto' && 'user' || 'auto' }}" not in wf
+               and "CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.start_source == 'auto' && github.event.inputs.relay == 'true' && 'relay' || (github.event_name == 'workflow_dispatch' && github.event.inputs.start_source != 'auto' && 'user' || 'auto') }}" in wf))
 checks.append(('R3958: iterate has no schedule trigger (manual dispatch only)',
                '\n  schedule:' not in wf and 'cron:' not in wf))
 checks.append(('R3960: watchdog keeps 10-minute schedule trigger (auto-start bootstrap)',
@@ -707,8 +832,21 @@ hold = fg[fg.index('run budget unavailable before start; holding the relay witho
 checks.append(('early hold does not touch pause or failure streak',
                'CI_LOOP_PAUSED' not in hold and 'CI_FAIL_STREAK' not in hold))
 checks.append(('budget gate suppresses allow_relay and emits budget_limit',
-               'if [ "$budget_exhausted" = "true" ] && [ "$allow" = "true" ]; then' in fg
+               'if [ "$budget_exhausted" = "true" ] && [ "$allow" = "true" ] && [ "$budget_self_relay" != "true" ]; then' in fg
                and 'echo "budget_limit=true"' in fg))
+checks.append(('R4039: failure_guard reads self_relay_available and lets budget_self_relay pass',
+               "bself=$(printf '%s\\n' \"$bout\" | sed -n 's/^self_relay_available=//p' | tail -1)" in fg
+               and 'budget_self_relay=false' in fg
+               and 'if [ "$bself" = "true" ]; then' in fg
+               and 'budget_self_relay=true' in fg
+               and 'self-relay allowed' in fg
+               and 'budget_self_relay' in fg))
+checks.append(('R4039: clean recovery stays on cold auto threshold (budget_exhausted)',
+               'if [ "$budget_exhausted" = "true" ]; then' in fg
+               and 'not dispatching clean recovery' in fg))
+checks.append(('R4039: relay successor stays relay=true + start_source=auto',
+               'gh workflow run iterate.yml -f resume=true -f relay=true -f start_source=auto' in wf
+               and "'relay' | 'auto'" not in wf))
 checks.append(('recovery dispatch is blocked when budget is exhausted',
                'if [ "$budget_exhausted" = "true" ]; then' in fg
                and 'not dispatching clean recovery' in fg))
@@ -815,7 +953,7 @@ checks.append(('R3975: budget stop card keeps budget 原因/title and appends �
                and '⚠ CI 运行预算暂不可用' in stop_step))
 gate = fg[fg.index('apply_budget_gate() {'):fg.index('emit_allow_relay() {')]
 checks.append(('R3975: budget card only when gate suppresses an allowed relay (real pauses win)',
-               'if [ "$budget_exhausted" = "true" ] && [ "$allow" = "true" ]; then' in gate
+               'if [ "$budget_exhausted" = "true" ] && [ "$allow" = "true" ] && [ "$budget_self_relay" != "true" ]; then' in gate
                and 'budget_limit=true' in gate and 'allow=false' in gate
                and 'if [ "$budget_limit" = "true" ]; then' in stop_step
                and stop_step.index('if { [ "$budget_limit" = "true" ] || [ "$window_limit" = "true" ]; } && [ -n "$stop_round_reason" ]; then')
@@ -823,8 +961,8 @@ checks.append(('R3975: budget card only when gate suppresses an allowed relay (r
 
 # R3978: automatic starts respect the CST start window (23-8 and 12-2
 # blocked); window holds are separate from budget exhaustion and real pauses.
-checks.append(('R3978: reserve gates mode=auto on start-window before reserving budget',
-               'if [ "$mode" = "auto" ]; then' in res
+checks.append(('R3978/R4039: reserve gates all non-user modes on start-window before reserving budget',
+               'if [ "$mode" != "user" ]; then' in res
                and 'start-window.sh' in res
                and res.index('start-window.sh') < res.index('run-budget.sh" reserve')
                and '--now "$now" --mode "$mode"' in res
@@ -857,8 +995,8 @@ checks.append(('R3978: stop card separates window hold from budget and merges re
                and '不在允许自动启动时段（CST' not in stop_step
                and 'RER_WINDOW_PRESTART_HOLD="$window_prestart_hold"' in stop_step
                and 'RER_WINDOW_ERROR="$window_error"' in stop_step))
-checks.append(('R3978: preflight gates automatic non-smoke runs on start-window before stale guard',
-               'if [ "${SMOKE:-false}" != "true" ] && [ "${CI_RUN_BUDGET_START_MODE:-auto}" = "auto" ]; then' in pre
+checks.append(('R3978/R4039: preflight gates automatic/relay non-smoke runs on start-window before stale guard',
+               'if [ "${SMOKE:-false}" != "true" ] && [ "${CI_RUN_BUDGET_START_MODE:-auto}" != "user" ]; then' in pre
                and 'start-window.sh' in pre
                and pre.index('start-window.sh') < pre.index('stale-run-guard.sh')
                and 'elif [ "$window_blocked" = "true" ]; then' in pre))

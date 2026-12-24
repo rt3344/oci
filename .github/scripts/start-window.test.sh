@@ -188,8 +188,8 @@ wf, wd, sg, rer = (open(p, encoding="utf-8").read() for p in sys.argv[1:5])
 checks = []
 
 pre = wf[wf.index("- name: Stale commit check"):wf.index("\n  iterate:\n")]
-checks.append(("preflight gates automatic non-smoke starts on start-window before stale guard",
-               'if [ "${SMOKE:-false}" != "true" ] && [ "${CI_RUN_BUDGET_START_MODE:-auto}" = "auto" ]; then' in pre
+checks.append(("preflight gates automatic/relay non-smoke starts on start-window before stale guard",
+               'if [ "${SMOKE:-false}" != "true" ] && [ "${CI_RUN_BUDGET_START_MODE:-auto}" != "user" ]; then' in pre
                and "start-window.sh" in pre
                and pre.index("start-window.sh") < pre.index("stale-run-guard.sh")))
 checks.append(("preflight fails closed on missing/failed/malformed window helper",
@@ -201,8 +201,8 @@ checks.append(("preflight forces verdict run=false when window blocked (keeps bu
                and 'elif [ "$window_blocked" = "true" ]; then\n            verdict="run=false"' in pre))
 
 res = wf[wf.index("- name: Reserve run budget (gradual recovery)"):wf.index("- name: Mark previous round card as relayed")]
-checks.append(("reserve re-checks start window only for mode=auto before reserving budget",
-               'if [ "$mode" = "auto" ]; then' in res
+checks.append(("reserve re-checks start window for all non-user modes before reserving budget",
+               'if [ "$mode" != "user" ]; then' in res
                and res.index("start-window.sh") < res.index('run-budget.sh" reserve')
                and 'if [ "$win_blocked" = "true" ]; then\n            avail="false"' in res))
 checks.append(("reserve emits window_blocked/window_next_at/window_error separately",

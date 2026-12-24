@@ -1,13 +1,22 @@
 #!/usr/bin/env bash
 # R3952: gradual-recovery run-time budget for the CI loop.
 #
-# Operator policy (2026-12-18):
+# Operator policy (2026-12-18; R4033/R4039 updated 2026-12-24):
 #   * Budget recovers gradually at 1/R of elapsed wall time (default R=10):
 #     every 10 seconds of wall clock restores 1 second of allowance, both
 #     while a round is running and while it is idle.
-#   * Automatic starts (schedule, watchdog, relay, auto recovery) need at
+#   * R4033: the account balance has NO capacity cap and accumulates across
+#     days/windows. CI_RUN_BUDGET_LIMIT_SECONDS is only the per-round cap;
+#     reserve grants allowance = min(remaining, limit) and leaves any surplus
+#     in the ledger. Negative scaled debt is accumulated credit.
+#   * Automatic cold starts (schedule, watchdog, clean recovery) need at
 #     least 90m of accumulated allowance: remaining >=
 #     CI_RUN_BUDGET_AUTO_MIN_START_SECONDS (default 5400).
+#   * R4039: when a round ends early and the successor is an immediate
+#     self-relay (--mode relay), it only needs
+#     self_relay_min_start = min(user_min, auto_min) (default 1800s = 30m).
+#     The cold-stop card/watchdog still use the auto threshold. Below the
+#     self-relay threshold the relay is held until cold auto recovery.
 #   * User starts (manual dispatch or Telegram /start) need at least 30m:
 #     remaining >= CI_RUN_BUDGET_USER_MIN_START_SECONDS (default 1800).
 #     There is no reset/bypass: a held start waits for gradual recovery.
@@ -19,10 +28,15 @@
 #
 # State format: `token:start_epoch:end_epoch;...` in CI_RUN_BUDGET_LEDGER.
 # Each interval charges its full duration at its start (conservative); the
-# global scaled debt (debt*R) decays by 1 unit per elapsed second. A reserved
-# round stores `start=reserve_now`, `end=reserve_now+floor(allowance*R/(R-1))`.
+# global scaled debt (debt*R) decays by 1 unit per elapsed second without a
+# zero floor (negative debt = accumulated account credit). A reserved round
+# stores `start=reserve_now`, `end=reserve_now+floor(allowance*R/(R-1))`.
 # If the runner dies/cancels before finalize, that full reservation stays in
-# the ledger and recovers only gradually.
+# the ledger and recovers only gradually. When more than 12 entries are
+# written, completed old intervals fold into `_carry:earliest_start:
+# earliest_start+total_duration` (same earliest anchor + total duration, so
+# the no-floor balance is mathematically unchanged); the current finalize
+# token is excluded so retries remain idempotent.
 #
 # The budget deadline handed to OpenCode is an offset from the ACTUAL OpenCode
 # launch time: floor((allowance - margin) * R / (R - 1)). Setup/teardown wall
@@ -35,13 +49,14 @@
 # Callers must not duplicate those defaults.
 #
 # Usage:
-#   run-budget.sh check      [--repo owner/repo] [--now epoch] [--mode auto|user]
-#   run-budget.sh reserve    [--repo owner/repo] [--now epoch] [--mode auto|user] [--current epoch] [--token id]
-#   run-budget.sh finalize   [--repo owner/repo] [--now epoch] [--mode auto|user] --token id
+#   run-budget.sh check      [--repo owner/repo] [--now epoch] [--mode auto|user|relay]
+#   run-budget.sh reserve    [--repo owner/repo] [--now epoch] [--mode auto|user|relay] [--current epoch] [--token id]
+#   run-budget.sh finalize   [--repo owner/repo] [--now epoch] [--mode auto|user|relay] --token id
 #                            [--start epoch --end epoch | --intervals "s:e;s:e;..."]
-#   run-budget.sh wait-reason [--resume-at epoch] [--mode auto|user]
+#   run-budget.sh wait-reason [--resume-at epoch] [--mode auto|user|relay]
 #
-# --mode defaults to auto (the stricter gate); user starts must pass --mode user.
+# --mode defaults to auto (the stricter cold-start gate); user starts pass
+# --mode user; an early-ended round's self-relay passes --mode relay.
 # --current is accepted as a compatibility no-op. Output is key=value on
 # stdout; exits 0 on a decision, non-zero when the ledger cannot be
 # read/validated/written (callers fail closed).
@@ -99,9 +114,9 @@ case "$CMD" in
     ;;
 esac
 case "$GATE" in
-  auto|user) ;;
+  auto|user|relay) ;;
   *)
-    echo "run-budget: invalid mode: $GATE (expected auto|user)" >&2
+    echo "run-budget: invalid mode: $GATE (expected auto|user|relay)" >&2
     exit 64
     ;;
 esac
@@ -130,6 +145,10 @@ if [ "$AUTO_MIN" -lt "$_floor" ]; then AUTO_MIN="$_floor"; fi
 if [ "$USER_MIN" -lt "$_floor" ]; then USER_MIN="$_floor"; fi
 if [ "$AUTO_MIN" -gt "$LIMIT" ]; then AUTO_MIN="$LIMIT"; fi
 if [ "$USER_MIN" -gt "$LIMIT" ]; then USER_MIN="$LIMIT"; fi
+# R4039: self-relay threshold reuses existing knobs (no new repository
+# variable): min(user_min, auto_min), default 1800s.
+RELAY_MIN="$USER_MIN"
+if [ "$AUTO_MIN" -lt "$RELAY_MIN" ]; then RELAY_MIN="$AUTO_MIN"; fi
 
 if [ "$CMD" = "wait-reason" ]; then
   if [ "$AUTO_MIN" -ge 60 ] && [ $((AUTO_MIN % 60)) -eq 0 ]; then
@@ -206,6 +225,7 @@ AWK_OUT="$(
     -v gate="$GATE" \
     -v auto_min="$AUTO_MIN" \
     -v user_min="$USER_MIN" \
+    -v relay_min="$RELAY_MIN" \
     -v tok_arg="$TOKEN" \
     -v st_arg="$START_ARG" \
     -v end_arg="$END_ARG" \
@@ -224,7 +244,8 @@ AWK_OUT="$(
   }
   # Scaled debt (seconds * div) at time t. Each interval charges its full
   # duration * div at its start; wall-clock time then decays debt by 1 unit
-  # per second (i.e. 1/div of elapsed time is recovered), floored at 0.
+  # per second. R4033: no zero floor — negative debt is accumulated account
+  # credit and carries across days/windows without a capacity cap.
   function debt_r_at(t,    i, gap, d, last, any) {
     d = 0; any = 0; last = 0
     for (i = 1; i <= n; i++) {
@@ -233,22 +254,21 @@ AWK_OUT="$(
         last = st[i]; any = 1
       } else {
         gap = st[i] - last
-        if (gap > 0) { d -= gap; if (d < 0) d = 0; last = st[i] }
+        if (gap > 0) { d -= gap; last = st[i] }
       }
       d += (en[i] - st[i]) * div
     }
     if (any && t > last) {
       gap = t - last
-      if (gap > 0) { d -= gap; if (d <= 0) d = 0 }
+      if (gap > 0) d -= gap
     }
     return d
   }
   function remaining_at(t,    remr) {
     remr = limit * div - debt_r_at(t)
     if (remr <= 0) return 0
-    remr = int(remr / div)
-    if (remr > limit) remr = limit
-    return remr
+    # R4033: no cap at limit; limit only caps one round of allowance.
+    return int(remr / div)
   }
   function calc_next_at(target_rem,    target, dnow, lo, hi, mid) {
     # Available when floor(remR/div) >= target_rem, i.e.
@@ -266,34 +286,66 @@ AWK_OUT="$(
     }
     return lo
   }
-  # Index of the first entry still affecting debt at now; earlier entries
-  # decayed to zero before later charges can be dropped safely.
+  # Index of the first entry still affecting debt at now. R4033: negative
+  # scaled debt is accumulated credit and must keep its earliest anchor, so
+  # a prefix is dropped only when scaled debt is exactly zero at a boundary
+  # (mathematically identical for all future times).
   function live_start(    i, gap, d, last, any, keep) {
     d = 0; any = 0; last = 0; keep = 1
     for (i = 1; i <= n; i++) {
-      if (st[i] > now) {
-        # Future entries have not started; preserve them, pruning only a
-        # fully-decayed prefix of past entries.
-        if (any && now > last) {
-          d -= (now - last)
-          if (d <= 0) keep = i
-        }
-        return keep
-      }
+      if (st[i] > now) return keep
       if (!any) {
         last = st[i]; any = 1; keep = i
       } else {
         gap = st[i] - last
-        if (gap > 0) { d -= gap; if (d < 0) d = 0; last = st[i] }
-        if (d <= 0) keep = i
+        if (gap > 0) { d -= gap; last = st[i] }
+        if (d == 0) keep = i
       }
       d += (en[i] - st[i]) * div
     }
-    if (any && now > last) {
-      d -= (now - last)
-      if (d <= 0) return n + 1
-    }
     return keep
+  }
+  # R4033: fold completed old intervals into one `_carry` anchor when the
+  # ledger exceeds 12 entries. With no zero floor, debt at t depends only on
+  # total duration and the earliest start, so folding is exact. Exclude the
+  # current finalize token family (idempotent retries) and entries still in
+  # flight (end > now).
+  function fold_entries(m,    i, eligible, carry_start, carry_dur, have_carry, km, kt2, ks2, ke2, kt3, ks3, ke3, kti, ksi, kei, j) {
+    if (m <= 12) return m
+    carry_start = 0; carry_dur = 0; have_carry = 0; km = 0
+    split("", kt2); split("", ks2); split("", ke2)
+    for (i = 1; i <= m; i++) {
+      eligible = 1
+      if (mode == "finalize" && (ot[i] == tok_arg || index(ot[i], tok_arg ".") == 1)) eligible = 0
+      if (oe[i] > now && ot[i] != "_carry") eligible = 0
+      if (eligible) {
+        if (!have_carry || os[i] < carry_start) carry_start = os[i]
+        carry_dur += oe[i] - os[i]
+        have_carry = 1
+      } else {
+        km++
+        kt2[km] = ot[i]; ks2[km] = os[i]; ke2[km] = oe[i]
+      }
+    }
+    if (!have_carry) return m
+    km++
+    kt2[km] = "_carry"; ks2[km] = carry_start; ke2[km] = carry_start + carry_dur
+    # sort folded list by start (stable enough for equal starts)
+    for (i = 1; i <= km; i++) {
+      kt3[i] = kt2[i]; ks3[i] = ks2[i]; ke3[i] = ke2[i]
+    }
+    for (i = 2; i <= km; i++) {
+      kti = kt3[i]; ksi = ks3[i]; kei = ke3[i]; j = i - 1
+      while (j >= 1 && ks3[j] > ksi) {
+        ks3[j + 1] = ks3[j]; kt3[j + 1] = kt3[j]; ke3[j + 1] = ke3[j]
+        j--
+      }
+      ks3[j + 1] = ksi; kt3[j + 1] = kti; ke3[j + 1] = kei
+    }
+    for (i = 1; i <= km; i++) {
+      ot[i] = kt3[i]; os[i] = ks3[i]; oe[i] = ke3[i]
+    }
+    return km
   }
   BEGIN {
     n = 0
@@ -328,13 +380,14 @@ AWK_OUT="$(
     start_out = 0
     deadline_offset = 0
     active_seconds = 0
-    avail_target = (gate == "auto" ? auto_min : user_min)
+    avail_target = (gate == "auto" ? auto_min : (gate == "relay" ? relay_min : user_min))
 
     if (mode == "reserve") {
       rem = remaining_at(now)
       if (rem >= avail_target) {
         avail = 1
-        allowance = rem
+        # R4033: limit is the per-round cap only; surplus stays in the account.
+        allowance = (rem > limit ? limit : rem)
       } else {
         avail = 0
         next_at = calc_next_at(avail_target)
@@ -448,17 +501,26 @@ AWK_OUT="$(
     }
 
     k = live_start()
-    out = ""
+    m = 0
     for (i = k; i <= n; i++) {
+      m++
+      ot[m] = tk[i]; os[m] = st[i]; oe[m] = en[i]
+    }
+    m = fold_entries(m)
+    out = ""
+    for (i = 1; i <= m; i++) {
       if (out != "") out = out ";"
-      out = out tk[i] ":" st[i] ":" en[i]
+      out = out ot[i] ":" os[i] ":" oe[i]
     }
     if (out == "") out = "-"
+    self_relay_avail = (rem >= relay_min ? 1 : 0)
 
     print "available=" (avail ? "true" : "false")
     print "used=" used
     print "remaining=" rem
     print "next_at=" next_at
+    print "self_relay_available=" (self_relay_avail ? "true" : "false")
+    print "self_relay_min_start=" relay_min
     print "limit=" limit
     print "recovery_divisor=" div
     print "margin=" margin

@@ -90,11 +90,13 @@ env:
   # R3978/R3989: automatic start windows come from the repository variable;
   # start-window.sh owns the fallback default and fail-closed validation.
   CI_AUTO_START_WINDOW_CST: ${{ vars.CI_AUTO_START_WINDOW_CST }}
-  # R3946/R3958: internal dispatches (relay/recovery/watchdog) pass
+  # R3946/R3958/R4039: internal dispatches (relay/recovery/watchdog) pass
   # start_source=auto; manual UI dispatches and watchdog /start wake default
-  # to user. Missing/unknown values fail closed to auto. The 6h schedule trigger
-  # was removed on 2026-12-18 (operator: scheduled CI tasks are not useful).
-  CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.start_source != 'auto' && 'user' || 'auto' }}
+  # to user. R4039: relay=true + start_source=auto derives mode=relay so an
+  # early-ended round can self-relay at the lower self-relay threshold; it
+  # still passes the automatic start-window gate. Missing/unknown values fail
+  # closed to auto. The 6h schedule trigger was removed on 2026-12-18.
+  CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.start_source == 'auto' && github.event.inputs.relay == 'true' && 'relay' || (github.event_name == 'workflow_dispatch' && github.event.inputs.start_source != 'auto' && 'user' || 'auto') }}
   # R3186: restore prefers the release package when it is at least as fresh as
   # the env-sync branch (R2904).  Carrying the release env for up to 12h made
   # that comparison always choose the branch, paying a ~226s clone every round.
@@ -174,7 +176,7 @@ jobs:
           # or Telegram /start wake) bypass this gate; smoke bypasses it too.
           # Missing/failed/malformed helper fails closed.
           window_blocked=false
-          if [ "${SMOKE:-false}" != "true" ] && [ "${CI_RUN_BUDGET_START_MODE:-auto}" = "auto" ]; then
+          if [ "${SMOKE:-false}" != "true" ] && [ "${CI_RUN_BUDGET_START_MODE:-auto}" != "user" ]; then
             if [ -f .github/scripts/start-window.sh ]; then
               if window_out=$(bash .github/scripts/start-window.sh 2>&1); then
                 printf '%s\n' "$window_out"
@@ -751,14 +753,14 @@ jobs:
           mode="${CI_RUN_BUDGET_START_MODE:-auto}"
           token="${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-1}-${now}"
           field() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | tail -1; }
-          # R3978/R3989: automatic starts are gated by the configured CST
-          # start window before any budget reservation. A window hold never
-          # reserves budget and is emitted separately so failure_guard does not
-          # misreport budget.
+          # R3978/R3989/R4039: all automatic starts (auto and relay) are gated
+          # by the configured CST start window before any budget reservation.
+          # A window hold never reserves budget and is emitted separately so
+          # failure_guard does not misreport budget.
           win_blocked=false
           win_next=""
           win_error="false"
-          if [ "$mode" = "auto" ]; then
+          if [ "$mode" != "user" ]; then
             if [ -f "$GITHUB_WORKSPACE/.github/scripts/start-window.sh" ]; then
               wout=$(bash "$GITHUB_WORKSPACE/.github/scripts/start-window.sh" --now "$now" 2>&1)
               wrc=$?
@@ -1146,6 +1148,7 @@ jobs:
           budget_in="${R2651_BUDGET_AVAILABLE:-}"
           budget_token="${R2651_BUDGET_TOKEN:-}"
           budget_exhausted=false
+          budget_self_relay=false
           budget_next_at="${R2651_BUDGET_NEXT_AT:-}"
           budget_error=false
           window_in="${R2651_WINDOW_BLOCKED:-}"
@@ -1201,10 +1204,15 @@ jobs:
               bactive=$(printf '%s\n' "$bout" | sed -n 's/^active_seconds=//p' | tail -1)
               bavail=$(printf '%s\n' "$bout" | sed -n 's/^available=//p' | tail -1)
               bnext=$(printf '%s\n' "$bout" | sed -n 's/^next_at=//p' | tail -1)
-              echo "run budget after round: active=${bactive:-0}s used=${bused:-?}s remaining=${brem:-?}s available=${bavail:-?} next_at=${bnext:-0}"
+              bself=$(printf '%s\n' "$bout" | sed -n 's/^self_relay_available=//p' | tail -1)
+              echo "run budget after round: active=${bactive:-0}s used=${bused:-?}s remaining=${brem:-?}s available=${bavail:-?} next_at=${bnext:-0} self_relay=${bself:-false}"
               if [ "$bavail" != "true" ]; then
                 budget_exhausted=true
                 budget_next_at="$bnext"
+                if [ "$bself" = "true" ]; then
+                  budget_self_relay=true
+                  echo "::notice::run budget below cold auto threshold; self-relay allowed (self_relay_available=true, next_at=${bnext:-0})"
+                fi
               fi
             else
               budget_exhausted=true
@@ -1360,12 +1368,18 @@ jobs:
             fi
           }
           apply_budget_gate() {
-            if [ "$budget_exhausted" = "true" ] && [ "$allow" = "true" ]; then
+            if [ "$budget_exhausted" = "true" ] && [ "$allow" = "true" ] && [ "$budget_self_relay" != "true" ]; then
               allow=false
               budget_limit=true
               budget_resume_at="$budget_next_at"
               if [ "$budget_error" = "true" ]; then budget_error_flag=true; fi
               echo "::notice::run budget exhausted; suppressing relay until gradual recovery restores capacity (next_at=${budget_resume_at:-unknown}, error=$budget_error_flag)"
+            elif [ "$budget_exhausted" = "true" ] && [ "$allow" = "true" ] && [ "$budget_self_relay" = "true" ]; then
+              # R4039: early-ended round with enough remaining balance
+              # self-relays immediately; real pauses/window holds already
+              # suppressed allow before this gate.
+              echo "::notice::run budget eligible for immediate self-relay (self_relay_available=true, cold next_at=${budget_next_at:-0})"
+              echo "budget_self_relay=true" >> "$GITHUB_OUTPUT"
             fi
           }
           emit_allow_relay() {

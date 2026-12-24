@@ -1,27 +1,42 @@
-# CI 运行预算：渐进恢复与只计 OpenCode 运行（R3916 → R3952 → R3988 → R3989）
+# CI 运行预算：渐进恢复、余额无上限与轮末自我接力（R3916 → R3952 → R3988 → R3989 → R4033 → R4039）
 
-日期：2026-12-16（R3916）；2026-12-17 更新（R3946 → R3952）；2026-12-21 更新（R3988 预算参数去硬编码；R3989 自动启动时段参数化与窗口停止卡动态文案）
+日期：2026-12-16（R3916）；2026-12-17 更新（R3946 → R3952）；2026-12-21 更新（R3988 预算参数去硬编码；R3989 自动启动时段参数化与窗口停止卡动态文案）；2026-12-24 更新（R4033 账户余额不设容量上限、可跨天累计，单轮仍限 90 分钟；R4039 轮末早停自我接力）
 
-## 现行规则（R3952）
+## 现行规则（R3952/R4033/R4039）
 
-- 总预算 `CI_RUN_BUDGET_LIMIT_SECONDS` 默认 `5400` 秒（90 分钟）。
+- **账户余额不设容量上限（R4033）**：`CI_RUN_BUDGET_LIMIT_SECONDS` 默认 `5400` 秒（90 分钟）只作为**单轮上限**；账户余额可跨天/跨窗口持续累积，空闲恢复超过 90 分钟后不截断，也不引入容量变量。`reserve` 每轮只发放 `allowance = min(remaining, limit)`，多余余额留在账本。
 - **渐进恢复**：每经过 `CI_RUN_BUDGET_RECOVERY_DIVISOR` 秒真实墙钟
   恢复 1 秒预算（由仓库变量配置；代码只保留未设置/非法时的兜底默认
   `10`；R3986/R3988）。运行中和空闲时都按真实时间恢复。
-- **自动启动需要攒满 90 分钟**：schedule、watchdog 普通 tick、relay、
+- **冷启动自动需要攒满 90 分钟**：schedule、watchdog 普通 tick、
   clean recovery、stale-run-guard 替换派发都按 `--mode auto` 检查，
   必须满足 `remaining >= CI_RUN_BUDGET_AUTO_MIN_START_SECONDS`（默认
-  `5400`，即满额）才能启动。
+  `5400`，即满额）才能启动；轮末自我接力后继按下方 R4039 的
+  `--mode relay` 门槛判定。
 - **用户启动至少要有 30 分钟**：手动 UI dispatch 与 Telegram `/start`
   唤醒按 `--mode user` 检查，必须满足
   `remaining >= CI_RUN_BUDGET_USER_MIN_START_SECONDS`（默认 `1800`）。
   不足时直接 hold，等待渐进恢复攒够门槛；**没有账本归零/重置或任何
   reset 旁路**。
+- **轮末早停自我接力（R4039）**：早停且策略本来允许接力（`allow=true`，
+  真实暂停/启动时段优先）时，若 `remaining >= self_relay_min_start`，
+  `failure_guard` 立即放行并派发后继，不置 `budget_limit`。
+  `self_relay_min_start = min(user_min, auto_min)`，默认沿用
+  `CI_RUN_BUDGET_USER_MIN_START_SECONDS=1800s`（30 分钟），**不新增仓库变量**；
+  后继仍带 `relay=true + start_source=auto`，`CI_RUN_BUDGET_START_MODE`
+  推导为 `--mode relay`。
+- **自我接力仍受约束**：`--mode relay` 只降低门槛，不绕过暂停优先、
+  live 暂停复查、自动启动时段（preflight/Reserve 对所有 `mode != user`
+  检查）、账本 fail-closed、失败计数与 `min(remaining, limit)` 单轮上限。
+  满额跑满 90 分钟只剩 120s 尾留、或剩余不足 30 分钟时维持 hold，按
+  cold auto `next_at` 等待渐进恢复；clean recovery 仍走 `--mode auto`
+  冷启动 90 分钟门槛。
 - 两个阈值都会钳制到 `[margin+1, limit]`（默认 margin 120），保证
   启动时至少留有非负的运行余量。
-- `CI_RUN_BUDGET_START_MODE` 由事件与 `start_source` 推导：schedule、
-  relay/recovery/watchdog 内部派发为 `auto`；手动 UI dispatch 与
-  `/start` 唤醒为 `user`。缺失或未知值 fail-closed 到更严格的 `auto`。
+- `CI_RUN_BUDGET_START_MODE` 由事件、`start_source` 与 `relay` 推导：
+  `relay=true + start_source=auto` 为 `relay`；其余 relay/recovery/
+  watchdog 内部派发为 `auto`；手动 UI dispatch 与 `/start` 唤醒为
+  `user`。缺失或未知值 fail-closed 到更严格的 `auto`。
 - **只计实际 OpenCode 运行时间**：`run-opencode.sh` 为每次本地
   OpenCode attempt 记录真实 `start:end`，热切换 `exec` 追加后续
   attempt。restore/select/self-test/upload/publish/snapshot/relay/notify
@@ -49,10 +64,10 @@
 
 | 仓库变量 | 默认 | 含义 |
 | --- | --- | --- |
-| `CI_RUN_BUDGET_LIMIT_SECONDS` | `5400` | 预算上限（秒，90 分钟） |
+| `CI_RUN_BUDGET_LIMIT_SECONDS` | `5400` | 单轮上限（秒，90 分钟）；账户余额无容量上限 |
 | `CI_RUN_BUDGET_RECOVERY_DIVISOR` | `10` | 每 `R` 秒真实时间恢复 1 秒；`<2` 或非数字回退 10 |
 | `CI_RUN_BUDGET_TAIL_MARGIN_SECONDS` | `120` | 截止时间前留给收尾/抖动的余量；`>= limit` 时钳制为 `limit-1` |
-| `CI_RUN_BUDGET_AUTO_MIN_START_SECONDS` | `5400` | 自动启动所需最低剩余额度（攒满 90 分钟）；钳制在 `margin+1 .. limit` |
+| `CI_RUN_BUDGET_AUTO_MIN_START_SECONDS` | `5400` | 冷启动自动门槛（攒满 90 分钟）；钳制在 `margin+1 .. limit`；自我接力门槛取 `min(user_min, auto_min)` 不新增变量 |
 | `CI_RUN_BUDGET_USER_MIN_START_SECONDS` | `1800` | 用户启动所需最低剩余额度（30 分钟）；钳制在 `margin+1 .. limit` |
 | `CI_AUTO_START_WINDOW_CST` | `08:00-12:00,14:00-23:00` | 自动启动允许的 CST 时段列表（`HH:MM-HH:MM`，逗号分隔）；非法配置 fail-closed |
 
@@ -69,8 +84,8 @@
 
 脚本仍读取 `CI_RUN_BUDGET_LEDGER_VAR`（默认 `CI_RUN_BUDGET_LEDGER`）作为
 账本变量名。`check/reserve/finalize` 输出会打印实际生效的
-`limit/recovery_divisor/margin/auto_min_start/user_min_start/start_mode`。
-`--mode auto|user` 选择生效门槛；`--current` 仅作为旧调用兼容参数存在，
+`limit/recovery_divisor/margin/auto_min_start/user_min_start/self_relay_min_start/self_relay_available/start_mode`。
+`--mode auto|user|relay` 选择生效门槛；`--current` 仅作为旧调用兼容参数存在，
 不再改变判定或截止时间锚点。
 
 ## 启动来源
@@ -80,18 +95,20 @@
 推导预算模式：
 
 ```yaml
-CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.start_source != 'auto' && 'user' || 'auto' }}
+CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.start_source == 'auto' && github.event.inputs.relay == 'true' && 'relay' || (github.event_name == 'workflow_dispatch' && github.event.inputs.start_source != 'auto' && 'user' || 'auto') }}
 ```
 
 - schedule 事件为 `auto`。
+- `relay=true + start_source=auto`（轮末自我接力后继）为 `relay`。
 - 手动 UI dispatch 及 watchdog `/start` 唤醒为 `user`。
 - relay、clean recovery、stale-run-guard 替换派发、watchdog 普通 tick
   显式传 `start_source=auto`。
 - `Resume loop on manual dispatch` 只在非 auto 来源执行并清
   `CI_LOOP_PAUSED`/失败计数；自动派发（含 relay/恢复/watchdog）不能
   清掉运营者暂停。
-- 预算检查按对应模式执行：自动启动需 `>= 5400s`，用户启动需
-  `>= 1800s`；`Resume loop` 也在预算可用之后才执行。
+- 预算检查按对应模式执行：冷启动自动需 `>= 5400s`，用户启动需
+  `>= 1800s`，自我接力需 `>= min(user_min, auto_min)`（默认 1800s）；
+  `Resume loop` 也在预算可用之后才执行。
 
 ## 账本模型
 
@@ -99,14 +116,23 @@ CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github
 
 - `R = recovery_divisor`。每个区间在 `start` 时一次性记入
   `(end-start)*R` 的缩放债务；真实时间每过 1 秒债务减 1（即恢复
-  `1/R` 秒预算），下限 0。
+  `1/R` 秒预算）。R4033：债务**没有 0 下限**，负缩放债务就是累计信用
+  （账户余额可超过 `limit` 并跨天累计）；`remaining_at` 不再按 `limit`
+  截断，只有 `rem <= 0` 时余额为 0。`limit` 只限制单轮 `allowance`。
 - 运行中净消耗 `(R-1)/R` 秒/秒（默认 `9/10`）；满额 5400s 在持续
   运行到 deadline 时最多跑 `floor((5400-120)*10/9) = 5866s`，结算后
   正好留下 120s 尾留，之后需逐步恢复到对应门槛才能再启动。
 - `reserve` 写入最坏情况毛时长区间
-  `floor(allowance*R/(R-1))`（满额 6000s）。若 runner 在 `finalize`
-  前被杀/取消，这条保守区间留在账本中，只能按 1/10 速度渐进恢复，
-  无法靠崩溃绕过上限。
+  `floor(allowance*R/(R-1))`（满额 6000s）；R4033 起先取
+  `allowance = min(remaining, limit)`，余额充足时单轮仍最多 90 分钟，
+  未发放的余额保留在账本。若 runner 在 `finalize` 前被杀/取消，这条
+  保守区间留在账本中，只能按 1/R 速度渐进恢复，无法靠崩溃绕过上限。
+- **账本锚点折叠（R4033）**：写入时条目超过 12 条，会把已完成旧区间
+  折叠为 `_carry:最早开始:最早开始+总时长` 锚点（保留负债务与最早时间
+  起点；无下限模型下债务只取决于总时长与最早起点，数学等价）。当前
+  `finalize` token 家族及仍在进行（`end > now`）的条目排除在折叠外，
+  保证同一 token finalize 重试幂等。`live_start` 只在缩放债务恰为 0 时
+  剪前缀；负债务（积攒余额）始终保留最早锚点。
 - `reserve` 输出的 `start` 是预留时刻，`deadline_offset` 是**从实际
   OpenCode 启动时刻起**的偏移
   `floor((allowance-margin)*R/(R-1))`（满额 5866s）。`run-opencode.sh`
@@ -114,7 +140,8 @@ CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github
   `RUN_OPENCODE_DEADLINE`，热切换 `exec` 继承同一绝对截止时间，不再
   重锚；准备阶段不再缩短 OpenCode 可运行时间。
 - `reserve` 的可用判定是 `remaining >= minimum`，其中 minimum 由
-  `--mode` 选择 `auto_min_start` 或 `user_min_start`（默认 5400 / 1800）。
+  `--mode` 选择 `auto_min_start`、`user_min_start` 或 `relay_min`
+  （`min(user_min, auto_min)`；默认 5400 / 1800 / 1800）。
 - `finalize` 用实际 OpenCode 区间替换该 token 的预留：
   - 正常结束：`run-opencode.sh` 每个 attempt 写一行 `start:end` 到
     `$RUNNER_TEMP/opencode-active-intervals`；多 attempt 追加为
@@ -129,19 +156,24 @@ CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github
     原最坏情况预留保留。
   - 缺失预留时按实际区间保守补记；超长损坏/恶意区间被钳制，避免
     永久占满预算。
-- `finalize` 固定以 `--mode auto` 检查结算后的 `available`，因为后继
-  relay 属于自动启动：非零 OpenCode 运行后若剩余不足 5400s，
-  `available=false` 并正常 hold relay；watchdog 每 10 分钟重查，等渐进
-  恢复攒满 90 分钟后才自动启动下一轮。0 秒轮则回到满额并允许立即自动
-  接力。
+- `finalize --mode auto` 仍按冷启动 90 分钟门槛输出 `available`/`next_at`
+  供停止卡/watchdog 口径；同时输出 `self_relay_available`（`remaining >=
+  self_relay_min_start`）与 `self_relay_min_start`（R4039）。早停且阈值
+  足够时 `failure_guard` 立即自我接力，后继以 `--mode relay` 预留；不足
+  30 分钟或满额跑满 90 分钟只剩 120s 尾留时维持 hold，按 cold auto
+  `next_at` 等渐进恢复。0 秒轮回到满额并允许立即自动接力。
+- `reserve --mode relay` 的门槛是 `min(user_min, auto_min)`，但仍发放
+  `allowance = min(remaining, limit)`，不突破单轮 90 分钟上限。
 
 ## 自动恢复与停止卡
 
 - 预算不足**不是** `CI_LOOP_PAUSED`：预算 hold 不修改
   `CI_LOOP_PAUSED`，也不增加 `CI_FAIL_STREAK`。
-- 一轮正常结束但结算后预算不足时，`failure_guard` 通过统一的
-  `emit_allow_relay` 抑制接力，输出 `budget_limit=true` 与
-  `budget_resume_at/next_at`；停止卡标题为「⏳ 等待运行预算恢复」（状态
+- 一轮正常结束但结算后预算不足时：R4039 先看
+  `self_relay_available=true`（且 `allow=true`、真实暂停/启动时段优先），
+  满足则立即派发后继、不置 `budget_limit`（`budget_self_relay=true`）；
+  否则 `failure_guard` 通过统一的 `emit_allow_relay` 抑制接力，输出
+  `budget_limit=true` 与 `budget_resume_at/next_at`；停止卡标题为「⏳ 等待运行预算恢复」（状态
   不可用时「⚠ CI 运行预算暂不可用」），正文由
   `run-budget.sh wait-reason --resume-at ...` 按归一化后的实际
   `auto_min_start` / `recovery_divisor` 生成「至少恢复 N 分钟/秒（每 R
@@ -185,8 +217,9 @@ CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github
    或时段关闭/检查失败直接 `verdict=run=false`，整个 iterate job 不
    启动。`smoke` 一次性测试绕过预算与时段。
 2. `Reserve run budget (gradual recovery)` 在 `Acquire lock` 之后、
-   `Prepare target workspace` 之前执行；`mode=auto` 先检查启动时段，
-   关闭或异常时不预留预算，输出 `available=false` 及独立的
+   `Prepare target workspace` 之前执行；所有非 `user` 自动模式（`auto`/
+   `relay`）先检查启动时段，关闭或异常时不预留预算，输出
+   `available=false` 及独立的
    `window_blocked/window_next_at/window_error`。允许时才传
    `--now "$now" --mode "$mode"` 预留，输出
    `available/token/start/allowance/deadline_offset/next_at/error`。
@@ -202,13 +235,16 @@ CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github
    分支，再通过 `emit_allow_relay` 输出结果。R3978 增窗口输入与
    `window_prestart_hold` 早退分支（不触 streak/pause）；`emit_allow_relay`
    先过启动时段闸再过预算闸，窗口关闭/异常只发 `window_*` 字段。
+   R4039：预算闸读取 finalize 的 `self_relay_available`，`budget_self_relay`
+   时不抑制接力；clean recovery 仍受冷启动 `budget_exhausted` 约束。
 6. `maybe_dispatch_recovery` 在窗口关闭/异常或预算耗尽时不派发
    clean recovery（窗口优先），真实暂停优先于窗口标记。
 7. relay 在退避等待后、派发前二次检查启动时段；关闭/异常时输出
    `relayed=false` + `window_limit/window_resume_at/window_error` 并
    正常退出（`Notify loop stop` 合并这些标记显示等待时段卡）。
-8. relay 与 clean recovery 派发均带 `start_source=auto`，按自动门槛
-   （90m）判定。
+8. relay 与 clean recovery 派发均带 `start_source=auto`；relay 后继按
+   `--mode relay`（`self_relay_min_start`）预留，clean recovery 仍按
+   冷启动 `--mode auto`（90m）判定。
 9. `stale-run-guard.sh` 的替换派发同样带 `start_source=auto`，且仅在
    上下文为 supersede 时先检查启动时段；关闭/缺失/失败/非法输出时
    不派发替换并 `emit false`（fail-closed idle）。
@@ -232,6 +268,15 @@ CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github
 - 默认配置 5400/10/120/5400/1800、非法配置回退与自定义上限/阈值；
 - 自动门槛：5399s 拒绝、5400s 允许；用户门槛：1400s/1799s 拒绝、
   1800s 允许，且不足时保持账本不变、没有 reset 旁路；
+- R4033：空闲一天余额超过单轮上限（120→10920 等场景）、单轮仍只发
+  `min(remaining,limit)`、多日空闲继续无封顶累计、超过 12 条折叠 `_carry`
+  后余额/used 精确不变、同 token finalize 重试幂等、旧“完全衰减丢弃”
+  改为保留负债务/最早锚点；
+- R4039：87s 早停剩 5324s 时 `available=false` 但 `self_relay_available=true`、
+  `--mode relay` 立即预留；1800s 允许/1799s 拒绝与恢复 `next_at`；
+  `min(user_min,auto_min)`；满额 90m 轮剩 120s 禁止自我接力；
+  `relay=true+start_source=auto → mode=relay`、preflight/Reserve 对
+  `auto/relay` 检查启动时段、预算闸仅在 `budget_self_relay != true` 时抑制；
 - 10 秒空闲恢复 1 秒、600s 运行净消耗 540s、长轮次等待恢复；
 - 满额 5866s 到期正好留 120s 尾留；6000s 崩溃预留渐进恢复；
 - 空区间 0 时长结算、跳过/失败轮次立即释放、多 attempt 区间合并、
