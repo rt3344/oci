@@ -15,6 +15,11 @@ trap 'rm -rf "$TD"' EXIT
 # probe matrix only checks their wiring (R3864 covers the path resolution).
 export STEP_GAP_HOST_LOG="$TD/no-host.log"
 export STEP_GAP_PLUGIN_LOG="$TD/no-plugin.log"
+# R4029: isolate the default proxy log from the shared runner egress state
+# (otherwise every synthetic capture parses a live ~/work/_temp/egress log).
+export STEP_GAP_PROXY_LOG="$TD/no-proxy.log"
+# ...and the shared run log (a live runner log can be multi-MB).
+export STEP_GAP_RUN_LOG="$TD/no-run.log"
 # R4020: capture is deterministic in tests; do not scan the developer/runner's
 # live opencode processes (their /proc thread + socket listing made each
 # synthetic capture depend on host load).  Production keeps pgrep discovery.

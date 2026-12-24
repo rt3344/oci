@@ -19,7 +19,15 @@
 #   it after the gateway health check)
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_src="${BASH_SOURCE[0]}"
+case "$_src" in
+  */*) _src_dir="${_src%/*}"; _src_dir="${_src_dir:-/}" ;;
+  *) _src_dir="." ;;
+esac
+case "$_src_dir" in
+  /*) SCRIPT_DIR="$_src_dir" ;;
+  *) SCRIPT_DIR="$PWD/$_src_dir" ;;
+esac
 RUNNER_TEMP="${RUNNER_TEMP:-/tmp}"
 EGRESS_STATE_DIR="${EGRESS_STATE_DIR:-$RUNNER_TEMP/egress}"
 export EGRESS_STATE_DIR
@@ -44,21 +52,39 @@ write_slots() { # <canon-state> <slot-state|empty> <slot-available>
   # lanes visible). A provisional two-lane table written here would briefly hide
   # the other lanes and make the bridge move sessions off them.
   [ "${EGRESS_EXTRA_WRITE_SLOTS:-1}" = "0" ] && return 0
-  local canon="$1" slot="$2" available="${3:-false}" tmp dir
-  dir="$(dirname "$SLOTS_FILE")"
+  local canon="$1" slot="$2" available="${3:-false}" tmp dir at
+  local canon_kind=unknown canon_up=unknown canon_egress=unknown canon_direct=unknown
+  local slot_kind="" slot_up="" slot_egress="" slot_direct=""
+  case "$SLOTS_FILE" in
+    */*) dir="${SLOTS_FILE%/*}"; dir="${dir:-/}" ;;
+    *) dir="." ;;
+  esac
   mkdir -p "$dir" || return 1
   tmp="$SLOTS_FILE.tmp.$$"
+  TZ=UTC0 printf -v at '%(%Y-%m-%dT%H:%M:%SZ)T' -1
+  if [ -s "$canon" ]; then
+    { IFS= read -r canon_kind; IFS= read -r canon_up; IFS= read -r canon_egress; IFS= read -r canon_direct; } \
+      < <(jq -r '.kind // "unknown", .upstream // "unknown", .egress_ip // "unknown", .direct_ip // "unknown"' "$canon" 2>/dev/null)
+    canon_kind="${canon_kind:-unknown}"
+    canon_up="${canon_up:-unknown}"
+    canon_egress="${canon_egress:-unknown}"
+    canon_direct="${canon_direct:-unknown}"
+  fi
+  if [ -n "$slot" ] && [ -s "$slot" ]; then
+    { IFS= read -r slot_kind; IFS= read -r slot_up; IFS= read -r slot_egress; IFS= read -r slot_direct; } \
+      < <(jq -r '.kind // "", .upstream // "", .egress_ip // "", .direct_ip // ""' "$slot" 2>/dev/null)
+  fi
   jq -n \
-    --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    --arg canon_kind "$(jq -r '.kind // "unknown"' "$canon" 2>/dev/null || echo unknown)" \
-    --arg canon_up "$(jq -r '.upstream // "unknown"' "$canon" 2>/dev/null || echo unknown)" \
-    --arg canon_egress "$(jq -r '.egress_ip // "unknown"' "$canon" 2>/dev/null || echo unknown)" \
-    --arg canon_direct "$(jq -r '.direct_ip // "unknown"' "$canon" 2>/dev/null || echo unknown)" \
+    --arg at "$at" \
+    --arg canon_kind "$canon_kind" \
+    --arg canon_up "$canon_up" \
+    --arg canon_egress "$canon_egress" \
+    --arg canon_direct "$canon_direct" \
     --arg canon_port "$CANON_PORT" \
-    --arg slot_kind "$(jq -r '.kind // ""' "$slot" 2>/dev/null || true)" \
-    --arg slot_up "$(jq -r '.upstream // ""' "$slot" 2>/dev/null || true)" \
-    --arg slot_egress "$(jq -r '.egress_ip // ""' "$slot" 2>/dev/null || true)" \
-    --arg slot_direct "$(jq -r '.direct_ip // ""' "$slot" 2>/dev/null || true)" \
+    --arg slot_kind "$slot_kind" \
+    --arg slot_up "$slot_up" \
+    --arg slot_egress "$slot_egress" \
+    --arg slot_direct "$slot_direct" \
     --arg slot_port "$PORT" \
     --arg slot_provider "$PROVIDER" \
     --arg slot_lane "$LANE" \
@@ -99,10 +125,14 @@ mkdir -p "$SLOT_DIR" || exit 1
 USED_FILE="$SLOT_DIR/used-upstreams.txt"
 : > "$USED_FILE"
 printf '%s\n' "$CANON_UP" >> "$USED_FILE"
+USED_COUNT=1
 for f in "$EGRESS_STATE_DIR"/slots/*/upstream; do
   [ -s "$f" ] || continue
   [ "$f" = "$SLOT_UPSTREAM" ] && [ "${EGRESS_EXTRA_ROTATE:-0}" != "1" ] && continue
-  cat "$f" >> "$USED_FILE" 2>/dev/null || true
+  while IFS= read -r _u || [ -n "$_u" ]; do
+    printf '%s\n' "$_u" >> "$USED_FILE"
+    USED_COUNT=$((USED_COUNT + 1))
+  done < "$f" 2>/dev/null || true
 done
 awk -F'\t' -v used_file="$USED_FILE" '
   BEGIN { while ((getline line < used_file) > 0) used[line]=1 }
@@ -136,7 +166,7 @@ if [ ! -s "$SLOT_CANDIDATES" ]; then
   write_slots "$CANON_STATE" "" false || true
   exit 2
 fi
-log "candidates=$(wc -l < "$SLOT_CANDIDATES") excluded=$(awk 'END{print NR}' "$USED_FILE") lane=$LANE port=$PORT"
+log "candidates=$(wc -l < "$SLOT_CANDIDATES") excluded=$USED_COUNT lane=$LANE port=$PORT"
 
 EXTRA_MODE="$(egress_extra_preflight_mode "${EGRESS_EXTRA_PREFLIGHT_MODE:-}")"
 ROTATE_RC=1
@@ -167,7 +197,8 @@ fi
 write_slots "$CANON_STATE" "$SLOT_STATE" true || {
   log "warning: could not write $SLOTS_FILE"
 }
-SLOT_UP=$(cat "$SLOT_UPSTREAM" 2>/dev/null || true)
+SLOT_UP=""
+if [ -s "$SLOT_UPSTREAM" ]; then IFS= read -r SLOT_UP < "$SLOT_UPSTREAM" || true; fi
 SLOT_EG=$(jq -r '.egress_ip // "unknown"' "$SLOT_STATE" 2>/dev/null || echo unknown)
 log "lane=$LANE provider=$PROVIDER port=$PORT upstream=$SLOT_UP egress=$SLOT_EG"
 exit 0

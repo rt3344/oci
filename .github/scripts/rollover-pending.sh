@@ -26,6 +26,15 @@ _ro_home() { printf '%s' "${HOME:-/root}"; }
 _ro_dir() { printf '%s' "${ROLLOVER_REQUEST_DIR:-${HOME:-/root}/.config/opencode/rollover-requests}"; }
 _ro_ctl() { printf '%s' "${LOOP_CTL_PATH:-${HOME:-/root}/.config/opencode/loop-ctl.json}"; }
 _ro_have_jq() { command -v jq >/dev/null 2>&1; }
+_ro_now_ms() { # <dest-var>: EPOCHREALTIME in pure bash, date fallback only if unset
+  local __dest="$1" __t="${EPOCHREALTIME:-}"
+  if [ -n "$__t" ]; then
+    __t="${__t//[.,]/}"
+    printf -v "$__dest" '%s' "$((10#$__t / 1000))"
+  else
+    printf -v "$__dest" '%s' "$(date +%s%3N)"
+  fi
+}
 
 # R4009: batch per-file JSON reads. Writer invocations evaluate the same Bot
 # state / loop-ctl / exit-assign files several times per round; setting
@@ -332,9 +341,10 @@ _ro_seed_doa_window() {
 # while that 429 is still the seed's first turn; otherwise a healthy successor
 # that later hit the normal quota would be misclassified forever.
 rollover_seed_pending() {
-  local sid="$1" observed="${2:-0}" f at attempts now seed_sid=""
+  local sid="$1" observed="${2:-0}" f at attempts now seed_sid="" seed_dir win=""
   [[ "$sid" =~ ^ses_[A-Za-z0-9_-]+$ ]] || return 1
-  f="$(_ro_seed_dir)/$sid.json"
+  seed_dir="${ROLLOVER_SEED_DIR:-${HOME:-/root}/.config/opencode/rollover-seeds}"
+  f="$seed_dir/$sid.json"
   [ -s "$f" ] && _ro_have_jq || return 1
   attempts=0; at=0; seed_sid=""
   {
@@ -347,12 +357,16 @@ rollover_seed_pending() {
   [ "$attempts" -lt 1 ] || return 1
   [ "$at" -gt 0 ] || return 1
   [ "$seed_sid" = "$sid" ] || return 1
-  now=$(date +%s%3N)
+  _ro_now_ms now
   [ $((now - at)) -le 86400000 ] || return 1
   case "$observed" in ''|*[!0-9]*) observed=0 ;; esac
   if [ "$observed" -gt 0 ]; then
+    win="${ROLLOVER_SEED_DOA_WINDOW_MS:-600000}"
+    case "$win" in ''|*[!0-9]*) win=600000 ;; esac
+    [ "$win" -gt 0 ] || win=600000
+    [ "$win" -le 3600000 ] || win=3600000
     [ $((observed - at)) -ge -10000 ] || return 1
-    [ $((observed - at)) -le "$(_ro_seed_doa_window)" ] || return 1
+    [ $((observed - at)) -le "$win" ] || return 1
   fi
   return 0
 }
@@ -529,10 +543,16 @@ _ro_active_sids() {
 # R2915 (operator: "多个活跃会话，谁先429（绝对时间戳）就换谁会话并且换IP"):
 # global active-session count, kept for the round log. Since R3784 this is
 # observation only — the switch determination uses the per-exit count below.
-rollover_active_session_count() {
-  _ro_have_jq || { printf '0'; return 0; }
+_ro_active_session_count_assign() { # <dest-var>
+  local __dest="$1"
+  if ! _ro_have_jq; then printf -v "$__dest" '%s' 0; return 0; fi
   _ro_load_active_sids
-  printf '%s' "${#_RO_ACTIVE_SIDS[@]}"
+  printf -v "$__dest" '%s' "${#_RO_ACTIVE_SIDS[@]}"
+}
+rollover_active_session_count() {
+  local __n
+  _ro_active_session_count_assign __n
+  printf '%s' "$__n"
 }
 
 _ro_load_exit_lanes() {
@@ -571,15 +591,22 @@ _ro_load_exit_lanes() {
 # keep the newest record; a missing/invalid record means canonical lane 0.
 # The lane integer is the exit identity: provider aliases map 1:1 to lanes and
 # an upstream re-provision does not move the session.
+_ro_exit_lane_assign() { # <sid> <dest-var>: no subshell, preserves lane cache
+  local sid="$1" __dest="$2" __lane=0
+  case "$sid" in
+    ses_*)
+      _ro_load_exit_lanes
+      if [ -n "${_RO_LANE_SEEN["$sid"]+x}" ]; then
+        __lane="${_RO_LANE_VAL["$sid"]}"
+      fi
+      ;;
+  esac
+  printf -v "$__dest" '%s' "$__lane"
+}
 _ro_exit_lane_for() {
-  local sid="$1"
-  case "$sid" in ses_*) ;; *) printf '0'; return 0 ;; esac
-  _ro_load_exit_lanes
-  if [ -n "${_RO_LANE_SEEN["$sid"]+x}" ]; then
-    printf '%s' "${_RO_LANE_VAL["$sid"]}"
-  else
-    printf '0'
-  fi
+  local __lane
+  _ro_exit_lane_assign "$1" __lane
+  printf '%s' "$__lane"
 }
 
 # R3784: how many ACTIVE sessions share this session's exit. This is the 429
@@ -587,10 +614,10 @@ _ro_exit_lane_for() {
 # means "first 429 only rotates the exit IP, the same session's second
 # consecutive 429 switches". 429 is session+IP scoped, so active sessions on
 # other exits must not inflate this count (each pool lane owns one session).
-rollover_active_exit_count() {
-  local sid="$1" lane s slane n=0
-  _ro_have_jq || { printf '0'; return 0; }
-  case "$sid" in ses_*) ;; *) printf '0'; return 0 ;; esac
+_ro_active_exit_count_assign() { # <sid> <dest-var>
+  local sid="$1" __dest="$2" lane s slane n=0
+  if ! _ro_have_jq; then printf -v "$__dest" '%s' 0; return 0; fi
+  case "$sid" in ses_*) ;; *) printf -v "$__dest" '%s' 0; return 0 ;; esac
   _ro_load_exit_lanes
   if [ -n "${_RO_LANE_SEEN["$sid"]+x}" ]; then lane="${_RO_LANE_VAL["$sid"]}"; else lane=0; fi
   _ro_load_active_sids
@@ -599,7 +626,12 @@ rollover_active_exit_count() {
     [ "$slane" = "$lane" ] || continue
     n=$((n + 1))
   done
-  printf '%s' "$n"
+  printf -v "$__dest" '%s' "$n"
+}
+rollover_active_exit_count() {
+  local __n
+  _ro_active_exit_count_assign "$1" __n
+  printf '%s' "$__n"
 }
 
 # 0 = the bridge can consume this request this run (so do not also resume the
@@ -624,7 +656,7 @@ rollover_request_actionable() {
     (.userInitiated // false),
     (.continuation // false)
   ' "$f" 2>/dev/null)
-  now=$(date +%s%3N)
+  _ro_now_ms now
   case "$ts" in ''|*[!0-9]*) ts=0 ;; esac
   # The bridge deletes malformed/expired requests (>24h) instead of consuming.
   [ "$ts" -gt 0 ] || return 1
@@ -635,8 +667,9 @@ rollover_request_actionable() {
 }
 
 rollover_pending_for() {
-  local sid="$1" f
+  local sid="$1" f dir
   [ -n "$sid" ] || return 1
-  f="$(_ro_dir)/$sid.json"
+  dir="${ROLLOVER_REQUEST_DIR:-${HOME:-/root}/.config/opencode/rollover-requests}"
+  f="$dir/$sid.json"
   rollover_request_actionable "$f"
 }

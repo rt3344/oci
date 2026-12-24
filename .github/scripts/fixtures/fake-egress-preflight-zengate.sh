@@ -24,12 +24,17 @@ fi
 
 if [ -n "${MOCK_LOG:-}" ]; then
   slot="${EGRESS_PROBE_DIR:-}"
-  printf 'START\t%s\t%s\tslot=%s\n' "$(date +%s%N)" "$target" "${slot##*/}" >> "$MOCK_LOG"
+  _start_ts="${EPOCHREALTIME//[.,]/}"
+  printf 'START\t%s\t%s\tslot=%s\n' "$_start_ts" "$target" "${slot##*/}" >> "$MOCK_LOG"
 fi
 
-if [ -n "${MOCK_SLEEPS:-}" ]; then
-  _sleep_override=$(awk -F'\t' -v t="$target" '$1==t{print $2; exit}' "$MOCK_SLEEPS" 2>/dev/null || true)
-  [ -n "$_sleep_override" ] && MOCK_SLEEP="$_sleep_override"
+if [ -n "${MOCK_SLEEPS:-}" ] && [ -r "$MOCK_SLEEPS" ]; then
+  while IFS=$'\t' read -r _st _sv _; do
+    if [ "$_st" = "$target" ]; then
+      [ -n "$_sv" ] && MOCK_SLEEP="$_sv"
+      break
+    fi
+  done < "$MOCK_SLEEPS"
 fi
 if [ -n "${MOCK_SLEEP:-}" ]; then
   sleep "$MOCK_SLEEP"
@@ -38,13 +43,18 @@ fi
 code="${FAKE_CODE-200}"
 why="${FAKE_REASON-ok}"
 egress=""
-if [ -n "${MOCK_RESULTS:-}" ]; then
-  line=$(awk -F'\t' -v t="$target" '$1==t{print; exit}' "$MOCK_RESULTS" 2>/dev/null || true)
-  code=$(printf '%s' "$line" | cut -f2)
-  why=$(printf '%s' "$line" | cut -f3)
-  egress=$(printf '%s' "$line" | cut -f4)
-  code="${code:-000}"
-  why="${why:-transport}"
+if [ -n "${MOCK_RESULTS:-}" ] && [ -r "$MOCK_RESULTS" ]; then
+  _found=0
+  while IFS=$'\t' read -r _rt _rc _rw _re _; do
+    if [ "$_rt" = "$target" ]; then
+      code="$_rc"; why="$_rw"; egress="$_re"; _found=1
+      break
+    fi
+  done < "$MOCK_RESULTS"
+  if [ "$_found" = 1 ]; then
+    code="${code:-000}"
+    why="${why:-transport}"
+  fi
 fi
 
 if [ -n "${EGRESS_PREFLIGHT_META:-}" ]; then

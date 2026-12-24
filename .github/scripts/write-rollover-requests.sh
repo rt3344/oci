@@ -119,7 +119,11 @@ case "$SEED_DOA_WINDOW_MS" in ''|*[!0-9]*) SEED_DOA_WINDOW_MS=600000 ;; esac
 [ "$SEED_DOA_WINDOW_MS" -le 3600000 ] || SEED_DOA_WINDOW_MS=3600000
 # R2780: reuse the exact "can the bridge consume this request now?" gate so a
 # stopped/halted/offline Bot cannot monopolize the one request per round.
-_RO_PENDING="$(dirname "$0")/rollover-pending.sh"
+case "$0" in
+  */*) _RO_PENDING_DIR="${0%/*}" ;;
+  *) _RO_PENDING_DIR="." ;;
+esac
+_RO_PENDING="$_RO_PENDING_DIR/rollover-pending.sh"
 ROLLOVER_PENDING_CACHE=1
 [ -f "$_RO_PENDING" ] && . "$_RO_PENDING" 2>/dev/null || true
 [ -d "$CFG" ] || { echo "rollover: no $CFG; skip"; echo "rollover_triggered=0"; exit 0; }
@@ -129,16 +133,34 @@ if ! mkdir -p "$DIR" 2>/dev/null; then
   exit 0
 fi
 
-TS=$(date +%s%3N)
+_ep_real="${EPOCHREALTIME:-}"
+if [ -n "$_ep_real" ]; then
+  _ep_real="${_ep_real//[.,]/}"
+  TS=$((_ep_real / 1000))
+else
+  TS=$(date +%s%3N)
+fi
 RUN="${GITHUB_RUN_ID:-}"
 
 # Collect only sessions currently bound to a Bot. Sessions that are not bound
 # have nothing to switch, and sessions that left the registry (already switched)
 # must not keep an old streak alive.
-SIDS=$(
-  for st in "$CFG"/tg-chats.json "$CFG"/tg-chats-*.json; do
-    [ -f "$st" ] || continue
-    st_mode=""; st_off=0; st_front=""; st_pinned=""
+# R4029: the SIDS loop used to spawn jq per tg-chats file and then run the
+# dedupe through awk. Use the rollover-pending cached state reader instead so
+# its later actionable checks reuse the same parsed fields, and dedupe in the
+# current shell (the loop must stay in the parent so the cache survives).
+SIDS=""
+declare -A _wr_seen_sid=()
+for st in "$CFG"/tg-chats.json "$CFG"/tg-chats-*.json; do
+  [ -f "$st" ] || continue
+  st_mode=""; st_off=0; st_front=""; st_pinned=""
+  if declare -F _ro_state_load >/dev/null 2>&1; then
+    _ro_state_load "$st"
+    st_mode="${_RO_STATE_MODE["$st"]:-}"
+    st_off="${_RO_STATE_OFF["$st"]:-0}"
+    st_front="${_RO_STATE_FRONT["$st"]:-}"
+    st_pinned="${_RO_STATE_PINNED["$st"]:-}"
+  else
     {
       IFS= read -r st_mode || true
       IFS= read -r st_off || true
@@ -150,32 +172,39 @@ SIDS=$(
       (.front // ""),
       (.pinned // "")
     ' "$st" 2>/dev/null)
-    # R3085（D9）：unbound Bot 的 front/pinned 只是历史记录，不参与换会话。
-    if [ "$st_mode" = "unbound" ]; then
-      echo "rollover: skip ${st##*/} (sessionMode=unbound)" >&2
-      continue
-    fi
-    # R2650: the per-Bot toggle lives in that Bot's state file (missing = on).
-    # A Bot turned off via the TG menu must not get a switch request at all.
-    if [ "$st_off" = "1" ]; then
-      echo "rollover: skip ${st##*/} (rollover429=false)" >&2
-      continue
-    fi
-    sid="$st_front"
-    case "$sid" in ses_*) ;; *) sid="$st_pinned" ;; esac
-    # R2651: only the exact session-id shape may become a filename. A corrupt
-    # or forged `front` containing `/` or `..` would otherwise make the write
-    # land outside the request directory.
-    case "$sid" in
-      ses_*) ;;
-      *) continue ;;
-    esac
-    case "$sid" in
-      *[!A-Za-z0-9_-]*) echo "rollover: skip unsafe session id ${sid:0:8}…" >&2 ;;
-      *) printf '%s\n' "$sid" ;;
-    esac
-  done | awk 'NF && !seen[$0]++'
-)
+  fi
+  # R3085（D9）：unbound Bot 的 front/pinned 只是历史记录，不参与换会话。
+  if [ "$st_mode" = "unbound" ]; then
+    echo "rollover: skip ${st##*/} (sessionMode=unbound)" >&2
+    continue
+  fi
+  # R2650: the per-Bot toggle lives in that Bot's state file (missing = on).
+  # A Bot turned off via the TG menu must not get a switch request at all.
+  if [ "$st_off" = "1" ]; then
+    echo "rollover: skip ${st##*/} (rollover429=false)" >&2
+    continue
+  fi
+  sid="$st_front"
+  case "$sid" in ses_*) ;; *) sid="$st_pinned" ;; esac
+  # R2651: only the exact session-id shape may become a filename. A corrupt
+  # or forged `front` containing `/` or `..` would otherwise make the write
+  # land outside the request directory.
+  case "$sid" in
+    ses_*) ;;
+    *) continue ;;
+  esac
+  case "$sid" in
+    *[!A-Za-z0-9_-]*) echo "rollover: skip unsafe session id ${sid:0:8}…" >&2 ;;
+    *)
+      # R4029: parent-shell dedupe preserves the old awk seen[$0]++ contract.
+      if [ -z "${_wr_seen_sid[$sid]+x}" ]; then
+        _wr_seen_sid["$sid"]=1
+        SIDS+="${sid}"$'\n'
+      fi
+      ;;
+  esac
+done
+SIDS="${SIDS%$'\n'}"
 if [ -z "$SIDS" ]; then
   echo "rollover: no bound session in $CFG; skip"
   echo "rollover_triggered=0"
@@ -183,19 +212,29 @@ if [ -z "$SIDS" ]; then
 fi
 
 # Previous per-session streaks (durable across runs, like the evidence file).
+# R4029: read both raw files in pure bash and normalize them in one jq call
+# (the old path spawned one jq per file on every writer invocation).
 PREV='{}'
-if [ -f "$STREAKS" ]; then
-  PREV=$(jq -c 'if type == "object" then . else {} end' "$STREAKS" 2>/dev/null || true)
-fi
-[ -n "$PREV" ] || PREV='{}'
-
-# R2914: one tolerant snapshot for deferred promotion, healthy-turn filtering
-# and the provider gate. A corrupt file reads as {} (never abort the round).
 EVID_JSON='{}'
-if [ -s "$EVIDENCE" ]; then
-  EVID_JSON=$(jq -c 'if type == "object" then . else {} end' "$EVIDENCE" 2>/dev/null || true)
+if [ -f "$STREAKS" ] || [ -s "$EVIDENCE" ]; then
+  _prev_raw=""
+  _ev_raw=""
+  if [ -f "$STREAKS" ]; then
+    IFS= read -r -d '' _prev_raw < "$STREAKS" || true
+  fi
+  if [ -s "$EVIDENCE" ]; then
+    IFS= read -r -d '' _ev_raw < "$EVIDENCE" || true
+  fi
+  {
+    IFS= read -r PREV || true
+    IFS= read -r EVID_JSON || true
+  } < <(jq -nr --arg p "$_prev_raw" --arg e "$_ev_raw" '
+    ($p | try fromjson catch null | if type == "object" then tojson else "{}" end),
+    ($e | try fromjson catch null | if type == "object" then tojson else "{}" end)
+  ' 2>/dev/null || true)
+  [ -n "$PREV" ] || PREV='{}'
+  [ -n "$EVID_JSON" ] || EVID_JSON='{}'
 fi
-[ -n "$EVID_JSON" ] || EVID_JSON='{}'
 
 # R3955: an extra-exit 429 only knows which session's lane hit quota. The
 # caller passes ROLLOVER_ONLY_SID so an earlier first-429 session on another
@@ -312,7 +351,7 @@ fi
 #   * no healthy turn after the latest 429 (per-session recovery);
 #   * latest 429 no older than DEFERRED_TTL_MS.
 if [ "$PREV" != "{}" ] && [ "$EVID_JSON" != "{}" ]; then
-  MERGED=$(printf '%s' "$NEW" | jq -c \
+  _MERGE_RAW=$(printf '%s' "$NEW" | jq -r \
     --argjson prev "$PREV" --argjson ev "$EVID_JSON" --arg sids "$SIDS" \
     --argjson now "$TS" --argjson ttl "$DEFERRED_TTL_MS" '
       ($sids | split("\n") | map(select(length > 0))) as $bound
@@ -352,10 +391,11 @@ if [ "$PREV" != "{}" ] && [ "$EVID_JSON" != "{}" ]; then
               sourceRun: ($e.run // $p.sourceRun // "")
             }}
         ) as $d (.; if .sessions[$d.sid] then . else .sessions[$d.sid] = $d.entry end)
+      | ([.sessions[] | select(.deferred == true)] | length), tojson
     ' 2>/dev/null || true)
-  if [ -n "$MERGED" ]; then
-    NEW="$MERGED"
-    DEFERRED_N=$(printf '%s' "$NEW" | jq -r '[.sessions[] | select(.deferred == true)] | length' 2>/dev/null || echo 0)
+  if [ -n "$_MERGE_RAW" ] && [[ "$_MERGE_RAW" == *$'\n'* ]]; then
+    DEFERRED_N="${_MERGE_RAW%%$'\n'*}"
+    NEW="${_MERGE_RAW#*$'\n'}"
     case "$DEFERRED_N" in ''|*[!0-9]*) DEFERRED_N=0 ;; esac
     [ "$DEFERRED_N" -gt 0 ] && echo "rollover: $DEFERRED_N deferred candidate(s) carried from an earlier round"
   fi
@@ -364,31 +404,51 @@ fi
 # R2700/R2769: streak >= 1 means the session has fresh 429 evidence. Order by
 # the earliest first-429 (sid only as a deterministic tie-break). Exactly one
 # request per invocation even when several sessions have 429 evidence.
-CANDIDATES=$(printf '%s' "$NEW" | jq -c '
-  [ .sessions | to_entries[]
-    | select((.value.streak | type) == "number" and .value.streak >= 1)
-    | select((.value.first429At | type) == "number" and .value.first429At > 0)
-    | {sid: .key, first: .value.first429At, user: (.value.userInitiated == true),
-       continuation: (.value.continuation == true),
-       userKnown: (.value.userInitiatedKnown == true),
-       deferred: (.value.deferred == true)} ]
-  | sort_by([.first, .sid])' 2>/dev/null || true)
-[ -n "$CANDIDATES" ] || CANDIDATES='[]'
-CANDIDATE_N=$(printf '%s' "$CANDIDATES" | jq -r 'length' 2>/dev/null || echo 0)
+# R4029: one jq call emits the filtered count, the compact candidate JSON and
+# the TSV rows consumed by the seed/actionability checks below. Filtering by
+# ROLLOVER_ONLY_SID happens in the same pass instead of two more jq processes.
+CANDIDATE_N=0
+CANDIDATES='[]'
+_CAND_TSV=""
+if [ "$ONLY_SET" = "1" ] && [ "$ONLY_VALID" != "1" ]; then
+  # Invalid ROLLOVER_ONLY_SID fails closed without spawning jq.
+  :
+else
+  {
+    IFS= read -r CANDIDATE_N || true
+    IFS= read -r CANDIDATES || true
+    while IFS= read -r _cand_row || [ -n "$_cand_row" ]; do
+      [ -n "$_cand_row" ] && _CAND_TSV+="${_cand_row}"$'\n'
+    done
+  } < <(printf '%s' "$NEW" | jq -r \
+    --arg sid "$ONLY_SID" --argjson only_set "$ONLY_SET" --arg run "$RUN" '
+    [ .sessions | to_entries[]
+      | select((.value.streak | type) == "number" and .value.streak >= 1)
+      | select((.value.first429At | type) == "number" and .value.first429At > 0)
+      | {sid: .key, first: .value.first429At, user: (.value.userInitiated == true),
+         continuation: (.value.continuation == true),
+         userKnown: (.value.userInitiatedKnown == true),
+         deferred: (.value.deferred == true),
+         streak: (.value.streak // 0),
+         streakKnown: (.value.streakKnown == true),
+         reqAlready:
+           (if ((.value.requestedRun // "") == $run)
+               and ((.value.requestedFirst429At // 0) > 0)
+               and ((.value.requestedFirst429At // 0) == (.value.first429At // 0))
+            then "1" else "0" end)} ]
+    | sort_by([.first, .sid])
+    | (if $only_set == 1 then map(select(.sid == $sid)) else . end) as $c
+    | ($c | length),
+      ($c | tojson),
+      ($c[] | [.sid, (.first|tostring), (.user|tostring), (.userKnown|tostring),
+               (.continuation|tostring), (.deferred|tostring), (.streak|tostring),
+               (.streakKnown|tostring), .reqAlready] | @tsv)
+  ' 2>/dev/null || true)
+fi
 case "$CANDIDATE_N" in ''|*[!0-9]*) CANDIDATE_N=0 ;; esac
-if [ "$ONLY_SET" = "1" ]; then
-  if [ "$ONLY_VALID" = "1" ]; then
-    CANDIDATES=$(printf '%s' "$CANDIDATES" | jq -c --arg sid "$ONLY_SID" \
-      '[.[] | select(.sid == $sid)]' 2>/dev/null || true)
-    [ -n "$CANDIDATES" ] || CANDIDATES='[]'
-  else
-    CANDIDATES='[]'
-  fi
-  CANDIDATE_N=$(printf '%s' "$CANDIDATES" | jq -r 'length' 2>/dev/null || echo 0)
-  case "$CANDIDATE_N" in ''|*[!0-9]*) CANDIDATE_N=0 ;; esac
-  if [ "$CANDIDATE_N" -eq 0 ] && [ "$ONLY_VALID" = "1" ]; then
-    echo "rollover: ROLLOVER_ONLY_SID $(redact_sid "$ONLY_SID") has no fresh 429 candidate" >&2
-  fi
+[ -n "$CANDIDATES" ] || CANDIDATES='[]'
+if [ "$ONLY_SET" = "1" ] && [ "$ONLY_VALID" = "1" ] && [ "$CANDIDATE_N" -eq 0 ]; then
+  echo "rollover: ROLLOVER_ONLY_SID $(redact_sid "$ONLY_SID") has no fresh 429 candidate" >&2
 fi
 
 # R2797: do not chain a rollover from the synthetic 429 produced by the previous
@@ -399,9 +459,14 @@ fi
 # invocation while keeping the exact filter when seed markers exist.
 if [ -d "$SEED_DIR" ] && [ "$CANDIDATE_N" -gt 0 ] \
    && compgen -G "$SEED_DIR/*.json" >/dev/null; then
-  _NOW_MS=$(date +%s%3N)
+  if [ -n "${EPOCHREALTIME:-}" ]; then
+    _ep_real="${EPOCHREALTIME//[.,]/}"
+    _NOW_MS=$((_ep_real / 1000))
+  else
+    _NOW_MS=$(date +%s%3N)
+  fi
   _FILTERED_TSV=""
-  while IFS=$'\t' read -r _sid _first _user _known _cont _defer; do
+  while IFS=$'\t' read -r _sid _first _user _known _cont _defer _streak _sknown _req_already; do
     [ -n "$_sid" ] || continue
     _skip=0
     case "$_sid" in
@@ -437,16 +502,22 @@ if [ -d "$SEED_DIR" ] && [ "$CANDIDATE_N" -gt 0 ] \
       echo "rollover: skip $(redact_sid "$_sid") (synthetic 429 on rollover successor's first turn; resume-once owns the one-shot retry)" >&2
       continue
     fi
-    _FILTERED_TSV="${_FILTERED_TSV}${_sid}"$'\t'"${_first}"$'\t'"${_user}"$'\t'"${_known}"$'\t'"${_cont}"$'\t'"${_defer}"$'\n'
-  done <<< "$(printf '%s' "$CANDIDATES" | jq -r '.[] | [.sid, (.first|tostring), (.user|tostring), (.userKnown|tostring), (.continuation|tostring), (.deferred|tostring)] | @tsv' 2>/dev/null)"
-  CANDIDATES=$(printf '%s' "$_FILTERED_TSV" | jq -Rsc '
+    _FILTERED_TSV="${_FILTERED_TSV}${_sid}"$'\t'"${_first}"$'\t'"${_user}"$'\t'"${_known}"$'\t'"${_cont}"$'\t'"${_defer}"$'\t'"${_streak}"$'\t'"${_sknown}"$'\t'"${_req_already}"$'\n'
+  done <<< "$_CAND_TSV"
+  CANDIDATE_N=0
+  CANDIDATES='[]'
+  {
+    IFS= read -r CANDIDATE_N || true
+    IFS= read -r CANDIDATES || true
+  } < <(printf '%s' "$_FILTERED_TSV" | jq -Rrs '
     split("\n") | map(select(length > 0) | split("\t") as $f
       | {sid:$f[0], first:(($f[1] // "0") | tonumber? // 0),
          user:($f[2] == "true"), continuation:($f[4] == "true"),
-         userKnown:($f[3] == "true"), deferred:($f[5] == "true")})' 2>/dev/null || true)
-  [ -n "$CANDIDATES" ] || CANDIDATES='[]'
-  CANDIDATE_N=$(printf '%s' "$CANDIDATES" | jq -r 'length' 2>/dev/null || echo 0)
+         userKnown:($f[3] == "true"), deferred:($f[5] == "true")})
+    | length, tojson' 2>/dev/null || true)
   case "$CANDIDATE_N" in ''|*[!0-9]*) CANDIDATE_N=0 ;; esac
+  [ -n "$CANDIDATES" ] || CANDIDATES='[]'
+  _CAND_TSV="$_FILTERED_TSV"
 fi
 
 # R2780 (2026-11-18): bot6 was stopped with the earliest-429 session, so every
@@ -455,39 +526,43 @@ fi
 # 1h23m. Prefer the earliest session whose owner can consume the switch NOW;
 # if none can, keep the legacy waiting request so it survives until the Bot
 # resumes.
-CANDIDATES_ACTIONABLE='[]'
-if declare -F rollover_sid_actionable >/dev/null 2>&1; then
-  _ACT_TSV=""
-  while IFS=$'\t' read -r _sid _first _user _cont _defer; do
-    [ -n "$_sid" ] || continue
-    case "$_first" in ''|*[!0-9]*) _first=0 ;; esac
-    [ "$_user" = "true" ] || _user=false
-    [ "$_cont" = "true" ] || _cont=false
-    [ "$_defer" = "true" ] || _defer=false
-    if rollover_sid_actionable "$_sid" false "$_user" "$_cont"; then
-      _ACT_TSV="${_ACT_TSV}${_sid}"$'\t'"${_first}"$'\t'"${_user}"$'\t'"${_cont}"$'\t'"${_defer}"$'\n'
-    fi
-  done <<< "$(printf '%s' "$CANDIDATES" | jq -r '.[] | [.sid, (.first|tostring), (.user|tostring), (.continuation|tostring), (.deferred|tostring)] | @tsv' 2>/dev/null)"
-  CANDIDATES_ACTIONABLE=$(printf '%s' "$_ACT_TSV" | jq -Rsc '
-    split("\n") | map(select(length > 0) | split("\t") as $f
-      | {sid:$f[0], first:(($f[1] // "0") | tonumber? // 0),
-         user:($f[2] == "true"), continuation:($f[3] == "true"),
-         deferred:($f[4] == "true")})' 2>/dev/null || true)
-  [ -n "$CANDIDATES_ACTIONABLE" ] || CANDIDATES_ACTIONABLE='[]'
-else
-  # Older/partial checkout without rollover-pending.sh: preserve the legacy
-  # behavior (treat every candidate as actionable) instead of marking all as
-  # waiting forever.
-  CANDIDATES_ACTIONABLE="$CANDIDATES"
+# R4029: actionability consumes the candidate TSV directly and records the
+# actionable SIDs; no JSON->TSV->JSON round trips or per-step length jq.
+_ACT_TSV=""
+_ACT_SIDS=""
+ACTIONABLE_N=0
+if [ "$CANDIDATE_N" -gt 0 ]; then
+  if declare -F rollover_sid_actionable >/dev/null 2>&1; then
+    while IFS=$'\t' read -r _sid _first _user _known _cont _defer _streak _sknown _req_already; do
+      [ -n "$_sid" ] || continue
+      case "$_first" in ''|*[!0-9]*) _first=0 ;; esac
+      [ "$_user" = "true" ] || _user=false
+      [ "$_known" = "true" ] || _known=false
+      [ "$_cont" = "true" ] || _cont=false
+      [ "$_defer" = "true" ] || _defer=false
+      if rollover_sid_actionable "$_sid" false "$_user" "$_cont"; then
+        _ACT_TSV+="${_sid}"$'\t'"${_first}"$'\t'"${_user}"$'\t'"${_known}"$'\t'"${_cont}"$'\t'"${_defer}"$'\t'"${_streak}"$'\t'"${_sknown}"$'\t'"${_req_already}"$'\n'
+        _ACT_SIDS+="${_sid}"$'\n'
+        ACTIONABLE_N=$((ACTIONABLE_N + 1))
+      fi
+    done <<< "$_CAND_TSV"
+  else
+    # Older/partial checkout without rollover-pending.sh: preserve the legacy
+    # behavior (treat every candidate as actionable) instead of marking all as
+    # waiting forever.
+    _ACT_TSV="$_CAND_TSV"
+    while IFS=$'\t' read -r _sid _rest; do
+      [ -n "$_sid" ] || continue
+      _ACT_SIDS+="${_sid}"$'\n'
+      ACTIONABLE_N=$((ACTIONABLE_N + 1))
+    done <<< "$_CAND_TSV"
+  fi
 fi
-ACTIONABLE_N=$(printf '%s' "$CANDIDATES_ACTIONABLE" | jq -r 'length' 2>/dev/null || echo 0)
 case "$ACTIONABLE_N" in ''|*[!0-9]*) ACTIONABLE_N=0 ;; esac
 
-POOL="$CANDIDATES"
 POOL_N="$CANDIDATE_N"
 CHOSEN_ACTIONABLE=0
 if [ "$ACTIONABLE_N" -gt 0 ]; then
-  POOL="$CANDIDATES_ACTIONABLE"
   POOL_N="$ACTIONABLE_N"
   CHOSEN_ACTIONABLE=1
   if [ "$CANDIDATE_N" -gt "$ACTIONABLE_N" ]; then
@@ -503,12 +578,17 @@ fi
 # single-session rule (first 429 rotates that exit's IP, the same session's
 # second consecutive 429 switches). Stopped/halted/offline/other-exit sessions
 # must not turn a lone exit into the multi branch.
-if declare -F rollover_active_session_count >/dev/null 2>&1; then
+if declare -F _ro_active_session_count_assign >/dev/null 2>&1; then
+  _ro_active_session_count_assign ACTIVE_N
+elif declare -F rollover_active_session_count >/dev/null 2>&1; then
   ACTIVE_N=$(rollover_active_session_count)
 else
   # Older/partial checkout without rollover-pending.sh: bound sessions are the
   # best available activity signal.
-  ACTIVE_N=$(printf '%s\n' "$SIDS" | awk 'NF { n++ } END { print n + 0 }')
+  ACTIVE_N=0
+  while IFS= read -r _asid; do
+    [ -n "$_asid" ] && ACTIVE_N=$((ACTIVE_N + 1))
+  done <<< "$SIDS"
 fi
 case "$ACTIVE_N" in ''|*[!0-9]*) ACTIVE_N=0 ;; esac
 echo "rollover_active=$ACTIVE_N"
@@ -519,10 +599,37 @@ case "$COUNTER" in ''|*[!0-9]*) COUNTER=0 ;; esac
 MODE=none
 CHOSEN=""
 ACTIVE_EXIT=0
+# R4029: the selected candidate and its NEW metadata come from the TSV row and
+# one jq read; the old path spawned separate jq for sid, deferred, streak and
+# the chosen marker/identity fields.
+POOL_STREAK=0
+POOL_KNOWN=false
+POOL_SID=""
+POOL_DEFERRED=false
+_POOL_REQ_ALREADY=0
+_POOL_USER=false
+_POOL_CONT=false
+_POOL_FIRST=0
 if [ "$POOL_N" -ge 1 ]; then
-  POOL_SID=$(printf '%s' "$POOL" | jq -r '.[0].sid // empty' 2>/dev/null || true)
-  POOL_DEFERRED=$(printf '%s' "$POOL" | jq -r '.[0].deferred == true' 2>/dev/null || echo false)
-  if [ -n "$POOL_SID" ] && declare -F rollover_active_exit_count >/dev/null 2>&1; then
+  if [ "$CHOSEN_ACTIONABLE" = "1" ]; then
+    _pool_row="${_ACT_TSV%%$'\n'*}"
+  else
+    _pool_row="${_CAND_TSV%%$'\n'*}"
+  fi
+  IFS=$'\t' read -r POOL_SID _pr_first _pr_user _pr_known _pr_cont _pr_defer \
+    POOL_STREAK _pr_sknown _POOL_REQ_ALREADY <<< "$_pool_row"
+  [ "$_pr_defer" = "true" ] && POOL_DEFERRED=true || POOL_DEFERRED=false
+  if [ -n "$POOL_SID" ]; then
+    case "$POOL_STREAK" in ''|*[!0-9]*) POOL_STREAK=0 ;; esac
+    [ "$_pr_sknown" = "true" ] && POOL_KNOWN=true || POOL_KNOWN=false
+    [ "$_POOL_REQ_ALREADY" = "1" ] || _POOL_REQ_ALREADY=0
+    [ "$_pr_user" = "true" ] && _POOL_USER=true || _POOL_USER=false
+    [ "$_pr_cont" = "true" ] && _POOL_CONT=true || _POOL_CONT=false
+    case "$_pr_first" in ''|*[!0-9]*) _POOL_FIRST=0 ;; *) _POOL_FIRST="$_pr_first" ;; esac
+  fi
+  if [ -n "$POOL_SID" ] && declare -F _ro_active_exit_count_assign >/dev/null 2>&1; then
+    _ro_active_exit_count_assign "$POOL_SID" ACTIVE_EXIT
+  elif [ -n "$POOL_SID" ] && declare -F rollover_active_exit_count >/dev/null 2>&1; then
     ACTIVE_EXIT=$(rollover_active_exit_count "$POOL_SID")
   else
     # Older/partial checkout without rollover-pending.sh: keep the old global
@@ -539,12 +646,19 @@ if [ "$POOL_N" -ge 1 ]; then
   # falls through to the single-session second-429 rule; >=2 keeps the R2780
   # durable waiting request for a genuinely shared (but currently stopped) exit.
   POOL_EXIT_N=0
-  if [ -n "$POOL_SID" ] && declare -F _ro_exit_lane_for >/dev/null 2>&1; then
+  if [ -n "$POOL_SID" ] && declare -F _ro_exit_lane_assign >/dev/null 2>&1; then
+    _ro_exit_lane_assign "$POOL_SID" POOL_LANE
+    while IFS=$'\t' read -r _exit_sid _exit_rest; do
+      [ -n "$_exit_sid" ] || continue
+      _ro_exit_lane_assign "$_exit_sid" _exit_lane
+      [ "$_exit_lane" = "$POOL_LANE" ] && POOL_EXIT_N=$((POOL_EXIT_N + 1))
+    done <<< "$_CAND_TSV"
+  elif [ -n "$POOL_SID" ] && declare -F _ro_exit_lane_for >/dev/null 2>&1; then
     POOL_LANE=$(_ro_exit_lane_for "$POOL_SID")
-    while IFS= read -r _exit_sid; do
+    while IFS=$'\t' read -r _exit_sid _exit_rest; do
       [ -n "$_exit_sid" ] || continue
       [ "$(_ro_exit_lane_for "$_exit_sid")" = "$POOL_LANE" ] && POOL_EXIT_N=$((POOL_EXIT_N + 1))
-    done < <(printf '%s' "$CANDIDATES" | jq -r '.[].sid // empty' 2>/dev/null)
+    done <<< "$_CAND_TSV"
   else
     # Older/partial checkout without rollover-pending.sh: keep the old global
     # fallback instead of changing the waiting-request behavior.
@@ -571,14 +685,6 @@ if [ "$POOL_N" -ge 1 ]; then
     [ -n "$CHOSEN" ] && echo "rollover: ${ACTIVE_EXIT} active sessions on this exit (${POOL_EXIT_N} candidates); first 429 switches that session + IP (next round)"
   else
     MODE=single
-    POOL_STREAK=0; POOL_KNOWN=false
-    {
-      IFS= read -r POOL_STREAK || true
-      IFS= read -r POOL_KNOWN || true
-    } < <(printf '%s' "$NEW" | jq -r --arg sid "$POOL_SID" \
-      '(.sessions[$sid].streak // 0), (.sessions[$sid].streakKnown // false)' 2>/dev/null)
-    case "$POOL_STREAK" in ''|*[!0-9]*) POOL_STREAK=0 ;; esac
-    [ "$POOL_KNOWN" = "true" ] || POOL_KNOWN=false
     # R2915 (operator: "第一次429：换IP；直接第二次429：换ip+会话"):
     # a lone session only switches on its SECOND consecutive 429. The first 429
     # is already handled by the workflow's egress rotation (relay or hot switch).
@@ -623,8 +729,8 @@ if [ "$CANDIDATE_N" -gt 0 ]; then
     --arg chosen "$CHOSEN" \
     --arg mode "$MODE" \
     --argjson chosen_actionable "$CHOSEN_ACTIONABLE" \
-    --argjson actionable "$CANDIDATES_ACTIONABLE" '
-      ($actionable | map(.sid)) as $act
+    --arg act_sids "$_ACT_SIDS" '
+      ($act_sids | split("\n") | map(select(length > 0))) as $act
       | .[]
       | .sid as $sid
       | ($new.sessions[$sid] // {}) as $n
@@ -660,44 +766,54 @@ CHOSEN_USER=false
 CHOSEN_CONT=false
 CHOSEN_FIRST=0
 if [ -n "$CHOSEN" ]; then
-  {
-    IFS= read -r REQUESTED_ALREADY || true
-    IFS= read -r CHOSEN_USER || true
-    IFS= read -r CHOSEN_CONT || true
-    IFS= read -r CHOSEN_FIRST || true
-  } < <(printf '%s' "$NEW" | jq -r --arg sid "$CHOSEN" --arg run "$RUN" '
-    (.sessions[$sid] // {}) as $s
-    | (if (($s.requestedRun // "") == $run)
-           and (($s.requestedFirst429At // 0) > 0)
-           and (($s.requestedFirst429At // 0) == ($s.first429At // 0))
-        then "1" else "0" end),
-      ($s.userInitiated == true),
-      ($s.continuation == true),
-      ($s.first429At // 0)' 2>/dev/null)
+  if [ "$CHOSEN" = "$POOL_SID" ]; then
+    REQUESTED_ALREADY="$_POOL_REQ_ALREADY"
+    CHOSEN_USER="$_POOL_USER"
+    CHOSEN_CONT="$_POOL_CONT"
+    CHOSEN_FIRST="$_POOL_FIRST"
+  else
+    # Defensive fallback for a hypothetical caller-selected session that was
+    # not the pool head; normally CHOSEN is always POOL_SID.
+    {
+      IFS= read -r REQUESTED_ALREADY || true
+      IFS= read -r CHOSEN_USER || true
+      IFS= read -r CHOSEN_CONT || true
+      IFS= read -r CHOSEN_FIRST || true
+    } < <(printf '%s' "$NEW" | jq -r --arg sid "$CHOSEN" --arg run "$RUN" '
+      (.sessions[$sid] // {}) as $s
+      | (if (($s.requestedRun // "") == $run)
+             and (($s.requestedFirst429At // 0) > 0)
+             and (($s.requestedFirst429At // 0) == ($s.first429At // 0))
+          then "1" else "0" end),
+        ($s.userInitiated == true),
+        ($s.continuation == true),
+        ($s.first429At // 0)' 2>/dev/null)
+  fi
   [ "$REQUESTED_ALREADY" = "1" ] || REQUESTED_ALREADY=0
   [ "$CHOSEN_USER" = "true" ] || CHOSEN_USER=false
   [ "$CHOSEN_CONT" = "true" ] || CHOSEN_CONT=false
   case "$CHOSEN_FIRST" in ''|*[!0-9]*) CHOSEN_FIRST=0 ;; esac
 fi
+# R4029: fold the chosen-session reset/marker into the deferred-marking jq
+# below so a trigger/requeue mutates NEW once instead of twice.
+_RESET_CHOSEN=0
+_MARK_REQUESTED=0
 if [ -n "$CHOSEN" ]; then
   FILE="$DIR/$CHOSEN.json"
   TMP="$FILE.tmp.$$"
   if [ "$REQUESTED_ALREADY" = "1" ]; then
     echo "rollover: request already queued for $(redact_sid "$CHOSEN") (reason=$REASON, first429At=$CHOSEN_FIRST, run=$RUN); not rewriting or re-triggering"
-    NEW=$(printf '%s' "$NEW" | jq -c --arg sid "$CHOSEN" '
-      .sessions[$sid].streak = 0
-      | .sessions[$sid].deferred = false
-      | .sessions[$sid].deferredAt = 0' 2>/dev/null || printf '%s' "$NEW")
-  elif jq -n \
-      --arg sid "$CHOSEN" \
-      --argjson ts "$TS" \
-      --argjson first "$CHOSEN_FIRST" \
-      --arg reason "$REASON" \
-      --arg run "$RUN" \
-      --argjson user "$CHOSEN_USER" \
-      --argjson cont "$CHOSEN_CONT" \
-      '{sid:$sid,ts:$ts,first429At:$first,reason:$reason,run:$run,userInitiated:$user,continuation:$cont}' > "$TMP" 2>/dev/null \
-     && mv -f "$TMP" "$FILE" 2>/dev/null; then
+    _RESET_CHOSEN=1
+  elif {
+      # R4029: pure-bash equivalent of the old jq request object
+      # {sid:$sid,ts:$ts,first429At:$first,reason:$reason,run:$run,
+      #  userInitiated:$user,continuation:$cont}; every value is escaped here.
+      json_escape_var "$CHOSEN" _ch_esc
+      json_escape_var "$REASON" _reason_esc
+      json_escape_var "$RUN" _req_run_esc
+      printf '{"sid":"%s","ts":%s,"first429At":%s,"reason":"%s","run":"%s","userInitiated":%s,"continuation":%s}\n' \
+        "$_ch_esc" "$TS" "$CHOSEN_FIRST" "$_reason_esc" "$_req_run_esc" "$CHOSEN_USER" "$CHOSEN_CONT" > "$TMP"
+    } 2>/dev/null && mv -f "$TMP" "$FILE" 2>/dev/null; then
     if [ "$CHOSEN_ACTIONABLE" = "1" ]; then
       TRIGGERED=1
       # R2700 (operator: "重置为0"): reset the switched session's counter to 0;
@@ -705,12 +821,8 @@ if [ -n "$CHOSEN" ]; then
       # R2914: the chosen one is no longer deferred; the leftover candidates are
       # marked below so they survive the next run.
       # R3955: persist the idempotence marker only for an actionable trigger.
-      NEW=$(printf '%s' "$NEW" | jq -c --arg sid "$CHOSEN" --arg run "$RUN" --argjson first "$CHOSEN_FIRST" '
-        .sessions[$sid].streak = 0
-        | .sessions[$sid].deferred = false
-        | .sessions[$sid].deferredAt = 0
-        | .sessions[$sid].requestedRun = $run
-        | .sessions[$sid].requestedFirst429At = $first' 2>/dev/null || printf '%s' "$NEW")
+      _RESET_CHOSEN=1
+      _MARK_REQUESTED=1
       echo "rollover request written: $(redact_sid "$CHOSEN") (reason=$REASON, dir=$DIR)"
     else
       # R2780: the owner is stopped/halted/offline. Keep the request durable so
@@ -738,18 +850,25 @@ elif [ -n "$CHOSEN" ]; then
 fi
 if [ "$CANDIDATE_N" -gt 0 ] && { [ "$MARK_ALL" = "1" ] || [ -n "$MARK_EXCEPT" ]; }; then
   NEW=$(printf '%s' "$NEW" | jq -c --argjson ts "$TS" --argjson cands "$CANDIDATES" \
-    --argjson all "$MARK_ALL" --arg exclude "$MARK_EXCEPT" '
+    --argjson all "$MARK_ALL" --arg exclude "$MARK_EXCEPT" \
+    --arg sid "$CHOSEN" --arg run "$RUN" --argjson first "$CHOSEN_FIRST" \
+    --argjson reset "$_RESET_CHOSEN" --argjson mark "$_MARK_REQUESTED" '
       ($cands | map(.sid)) as $cs
+      | (if $reset == 1 and $sid != "" then .sessions[$sid].streak = 0 else . end)
       | .sessions |= with_entries(
           .key as $k
+          | if $k == $sid and $mark == 1 then
+              .value.requestedRun = $run
+              | .value.requestedFirst429At = $first
+            else . end
           | if ($cs | index($k)) == null then .
-          elif ($all == 1) or ($k != $exclude) then
-            .value.deferred = true
-            | .value.deferredAt = ((.value.deferredAt // 0) as $d | if $d > 0 then $d else $ts end)
-          else
-            .value.deferred = false
-            | .value.deferredAt = 0
-          end
+            elif ($all == 1) or ($k != $exclude) then
+              .value.deferred = true
+              | .value.deferredAt = ((.value.deferredAt // 0) as $d | if $d > 0 then $d else $ts end)
+            else
+              .value.deferred = false
+              | .value.deferredAt = 0
+            end
         )' 2>/dev/null || printf '%s' "$NEW")
 fi
 

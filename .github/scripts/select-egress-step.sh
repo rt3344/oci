@@ -8,7 +8,17 @@ set +e
 # R2665: shared actionable-rollover helper (same gate as the bridge). A request
 # that is waiting on a stopped loop / halted session / offline Bot must not
 # suppress quota-tail recovery.
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/rollover-pending.sh"
+# R4029: resolve the sibling helper in pure bash (no dirname/cd subshell).
+_src="${BASH_SOURCE[0]}"
+case "$_src" in
+  */*) _src_dir="${_src%/*}"; _src_dir="${_src_dir:-/}" ;;
+  *) _src_dir="." ;;
+esac
+case "$_src_dir" in
+  /*) _step_dir="$_src_dir" ;;
+  *) _step_dir="$PWD/$_src_dir" ;;
+esac
+. "$_step_dir/rollover-pending.sh"
 # R2626 (operator: "改，给我一个菜单的选择按钮/界面"): capture the
 # PREVIOUS run's selected egress before selection overwrites it. A
 # pre-boot quota/429 tail is only recoverable in Option C when this
@@ -19,8 +29,15 @@ rm -f "$PREV_EXIT"
 if [ -s "$HOME/.config/opencode/exit-proxy.json" ]; then
   cp "$HOME/.config/opencode/exit-proxy.json" "$PREV_EXIT" 2>/dev/null || true
 fi
-bash "$GITHUB_WORKSPACE/.github/scripts/select-proxy.sh" 2>&1 | tee "$RUNNER_TEMP/select-proxy.log"
-rc=${PIPESTATUS[0]}
+# R4029: redirect and replay with shell builtins instead of tee/cat forks, and
+# parse the error line without grep/tail/sed/cut pipelines.
+emit_log() {
+  local _l
+  while IFS= read -r _l || [ -n "$_l" ]; do printf '%s\n' "$_l"; done < "$1"
+}
+bash "$GITHUB_WORKSPACE/.github/scripts/select-proxy.sh" > "$RUNNER_TEMP/select-proxy.log" 2>&1
+rc=$?
+emit_log "$RUNNER_TEMP/select-proxy.log"
 echo "select-proxy rc=$rc"
 if [ "$rc" -ne 0 ]; then
   # Do not leave a stale selection behind: the next run must select
@@ -32,17 +49,24 @@ if [ "$rc" -ne 0 ]; then
   # R2588/R2617：失败原因必须区分。direct quota 耗尽时探测拿到的是
   # 429；是否试过 relay 由 select-proxy 的 ERROR 行说明（当前默认
   # 不限量，所以通常是“no relay passed the path probe”）。
-  sel_err=$(grep -aE '^\[egress-select\] ERROR: ' "$RUNNER_TEMP/select-proxy.log" 2>/dev/null | tail -1 | sed -E 's/^\[egress-select\] ERROR: //' | cut -c1-240)
-  if printf '%s' "$sel_err" | grep -q 'direct free-quota exhausted'; then
-    reason="${sel_err:-direct free-quota exhausted}"
-    echo "::error::egress selection failed: $reason; ending this run so the next run can select a fresh egress"
-  elif printf '%s' "$sel_err" | grep -q 'path probe'; then
-    reason="${sel_err:-no candidate passed the path probe}"
-    echo "::error::egress selection failed: $reason; ending this run so the next run can select a fresh egress"
-  else
-    reason="no egress candidate answered 200 (select-proxy rc=$rc)"
-    echo "::error::egress selection failed: neither direct nor any relay answered 200; ending this run (no unverified egress)"
-  fi
+  sel_err=""
+  while IFS= read -r _sel_line || [ -n "$_sel_line" ]; do
+    case "$_sel_line" in
+      '[egress-select] ERROR: '*) sel_err="${_sel_line#\[egress-select\] ERROR: }" ;;
+    esac
+  done < "$RUNNER_TEMP/select-proxy.log"
+  sel_err="${sel_err:0:240}"
+  case "$sel_err" in
+    *'direct free-quota exhausted'*)
+      reason="${sel_err:-direct free-quota exhausted}"
+      echo "::error::egress selection failed: $reason; ending this run so the next run can select a fresh egress" ;;
+    *'path probe'*)
+      reason="${sel_err:-no candidate passed the path probe}"
+      echo "::error::egress selection failed: $reason; ending this run so the next run can select a fresh egress" ;;
+    *)
+      reason="no egress candidate answered 200 (select-proxy rc=$rc)"
+      echo "::error::egress selection failed: neither direct nor any relay answered 200; ending this run (no unverified egress)" ;;
+  esac
   echo "reason=$reason" >> "$GITHUB_OUTPUT"
   exit 1
 fi
@@ -72,10 +96,10 @@ if [ "${EGRESS_EXTRA_SLOTS:-1}" != "0" ]; then
   # (no pipefail), where a failed selector would otherwise look "selected".
   if bash "$GITHUB_WORKSPACE/.github/scripts/select-extra-egress.sh" \
        > "$RUNNER_TEMP/select-extra-egress.log" 2>&1; then
-    cat "$RUNNER_TEMP/select-extra-egress.log"
+    emit_log "$RUNNER_TEMP/select-extra-egress.log"
     echo "extra egress: selected"
   else
-    cat "$RUNNER_TEMP/select-extra-egress.log"
+    emit_log "$RUNNER_TEMP/select-extra-egress.log"
     echo "::warning::extra egress unavailable; canonical egress continues (see select-extra-egress.log)"
   fi
 else
@@ -89,17 +113,20 @@ fi
 # first run) → keep the conservative skip=quota-error.
 PREV_UP=""; PREV_EG=""
 if [ -s "$PREV_EXIT" ]; then
-  PREV_UP=$(jq -r '.upstream // empty' "$PREV_EXIT" 2>/dev/null || true)
-  PREV_EG=$(jq -r '.egress_ip // empty' "$PREV_EXIT" 2>/dev/null || true)
+  _prev_tsv=$(jq -r '[(.upstream // ""), (.egress_ip // "")] | @tsv' "$PREV_EXIT" 2>/dev/null) \
+    && IFS=$'\t' read -r PREV_UP PREV_EG <<< "$_prev_tsv" || true
 fi
-NEW_UP=$(jq -r '.upstream // empty' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null || true)
-NEW_EG=$(jq -r '.egress_ip // empty' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null || true)
+NEW_KIND=""; NEW_UP=""; NEW_EG=""; NEW_DIRECT=""
+_state_tsv=$(jq -r '[(.kind // "direct"), (.upstream // ""), (.egress_ip // ""), (.direct_ip // "?")] | @tsv' \
+  "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null) \
+  && IFS=$'\t' read -r NEW_KIND NEW_UP NEW_EG NEW_DIRECT <<< "$_state_tsv" || true
 # R3153（D9）：`unknown` 是选路在无法探测出口 IP 时写的占位符，不是出口身份
 # （select-proxy.sh / egress-rotate.sh 的 path preflight 分支都会写它）。
 # 只有两侧都是真实 IP 且不同才证明换过出口；任一侧未知都不能开启额度尾恢复，
 # 否则同一出口上的 pre-boot 429 会被立即重试，下一回合再吃一次 429。
 egress_ip_known() {
-  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+  local _v="${1,,}"
+  case "$_v" in
     ''|unknown) return 1 ;;
     *) return 0 ;;
   esac
@@ -158,9 +185,11 @@ echo "R2626/R2665 quota-tail recover: prev=${PREV_UP:-none}/${PREV_EG:-?} new=${
 # not the local proxy address or raw key=value fields (the 🌐 出口代理 panel
 # keeps full details).
 # R2520's "same keys as exitProxySummary()" no longer applies to this card.
-KIND=$(jq -r '.kind // "direct"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)
-UP=$(jq -r '.upstream // "direct"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)
-EIP=$(jq -r '.egress_ip // "?"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)
+KIND="$NEW_KIND"; UP="$NEW_UP"; EIP="$NEW_EG"
+if [ -n "$_state_tsv" ]; then
+  [ -n "$UP" ] || UP="direct"
+  [ -n "$EIP" ] || EIP="?"
+fi
 # R2740 (operator: "继续精简提示，现在很多废话"): when the exit is direct,
 # 出口 and 直连 are the same IP, so show it once. Only a proxied exit needs
 # the separate direct IP for comparison.
@@ -168,7 +197,7 @@ MSG="🌐 ${KIND}"
 [ -n "$UP" ] && [ "$UP" != "$KIND" ] && MSG="$MSG (${UP})"
 MSG="$MSG · 出口 ${EIP}"
 if [ "$KIND" != "direct" ]; then
-  MSG="$MSG · 直连 $(jq -r '.direct_ip // "?"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)"
+  MSG="$MSG · 直连 $NEW_DIRECT"
 fi
 # R2626: visible proof that this run may recover a pre-boot quota
 # tail once (only when the egress actually changed).

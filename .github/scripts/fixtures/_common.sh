@@ -14,9 +14,17 @@ fx_die() {
 #   no content / "-" -> copy stdin
 #   other            -> write one line (callers pass compact JSON or a token)
 fx_write() {
-  local path="$1"
+  local path="$1" dir
   [ -n "$path" ] || { fx_die "empty fixture path"; return 2; }
-  mkdir -p "$(dirname "$path")" || return 1
+  dir="${path%/*}"
+  if [ "$dir" = "$path" ]; then
+    dir="."
+  elif [ -z "$dir" ]; then
+    dir="/"
+  fi
+  if [ "$dir" != "." ] && [ ! -d "$dir" ]; then
+    mkdir -p "$dir" || return 1
+  fi
   if [ "$#" -lt 2 ] || [ "${2:-}" = "-" ]; then
     cat > "$path"
   else
@@ -28,5 +36,5 @@ fx_write() {
 # Creates the directory so callers never repeat mkdir -p at a fixture site.
 fx_dir() {
   [ -n "${1:-}" ] || { fx_die "empty fixture dir"; return 2; }
-  mkdir -p "$1"
+  [ -d "$1" ] || mkdir -p "$1"
 }

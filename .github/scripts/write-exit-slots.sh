@@ -20,7 +20,15 @@
 # the write is atomic and readers (the bridge) see either the old or new table.
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_src="${BASH_SOURCE[0]}"
+case "$_src" in
+  */*) _src_dir="${_src%/*}"; _src_dir="${_src_dir:-/}" ;;
+  *) _src_dir="." ;;
+esac
+case "$_src_dir" in
+  /*) SCRIPT_DIR="$_src_dir" ;;
+  *) SCRIPT_DIR="$PWD/$_src_dir" ;;
+esac
 RUNNER_TEMP="${RUNNER_TEMP:-/tmp}"
 STATE_DIR="${HOME}/.config/opencode"
 SLOTS_FILE="$STATE_DIR/exit-slots.json"
@@ -73,7 +81,7 @@ gateway_live() {
     | jq -e '.ok == true and .lane == 1' >/dev/null 2>&1
 }
 
-NOW=$(date +%s)
+printf -v NOW '%(%s)T' -1
 fresh_marker() { # <path> <max-age-seconds>
   local f="$1" max="$2" mt
   [ -e "$f" ] || return 1
@@ -112,39 +120,84 @@ mkdir -p "$STATE_DIR" 2>/dev/null || exit 1
 tmp="$SLOTS_FILE.tmp.$$"
 trap 'rm -f "$tmp"' EXIT
 
+# R4029: load canonical + every slot exit-proxy in one jq pass. A corrupt
+# file falls back to the old per-file tolerant reader below.
 canon_kind=unknown; canon_up=unknown; canon_egress=unknown; canon_direct=unknown
-if [ -s "$EGRESS_STATE_FILE" ]; then
-  { IFS= read -r canon_kind; IFS= read -r canon_up; IFS= read -r canon_egress; IFS= read -r canon_direct; } \
-    < <(jq -r '.kind // "unknown", .upstream // "unknown", .egress_ip // "unknown", .direct_ip // "unknown"' "$EGRESS_STATE_FILE" 2>/dev/null)
-  canon_kind="${canon_kind:-unknown}"
-  canon_up="${canon_up:-unknown}"
-  canon_egress="${canon_egress:-unknown}"
-  canon_direct="${canon_direct:-unknown}"
+declare -A _SLOT_KIND=() _SLOT_EGRESS=() _SLOT_DIRECT=()
+_state_files=()
+[ -s "$EGRESS_STATE_FILE" ] && _state_files+=("$EGRESS_STATE_FILE")
+for ((_l=1; _l<=EXTRA_LANES; _l++)); do
+  _sf="$EGRESS_STATE_DIR/slots/$_l/exit-proxy.json"
+  [ -s "$_sf" ] && _state_files+=("$_sf")
+done
+if [ "${#_state_files[@]}" -gt 0 ]; then
+  if _state_dump=$(jq -r --arg canon "$EGRESS_STATE_FILE" '
+      input_filename as $fn
+      | if $fn == $canon then
+          ["c", (.kind // "unknown"), (.upstream // "unknown"),
+           (.egress_ip // "unknown"), (.direct_ip // "unknown")] | @tsv
+        else
+          [($fn | split("/") | .[-2]), (.kind // ""), (.upstream // ""),
+           (.egress_ip // ""), (.direct_ip // "")] | @tsv
+        end
+    ' "${_state_files[@]}" 2>/dev/null); then
+    while IFS=$'\t' read -r _sid _sk _sup _seg _sdi; do
+      [ -n "$_sid" ] || continue
+      if [ "$_sid" = "c" ]; then
+        canon_kind="$_sk"; canon_up="$_sup"; canon_egress="$_seg"; canon_direct="$_sdi"
+      else
+        _SLOT_KIND["$_sid"]="$_sk"
+        _SLOT_EGRESS["$_sid"]="$_seg"
+        _SLOT_DIRECT["$_sid"]="$_sdi"
+      fi
+    done <<< "$_state_dump"
+  else
+    # One unreadable/corrupt slot file must not hide the others.
+    if [ -s "$EGRESS_STATE_FILE" ]; then
+      { IFS= read -r canon_kind; IFS= read -r canon_up; IFS= read -r canon_egress; IFS= read -r canon_direct; } \
+        < <(jq -r '.kind // "unknown", .upstream // "unknown", .egress_ip // "unknown", .direct_ip // "unknown"' "$EGRESS_STATE_FILE" 2>/dev/null)
+      canon_kind="${canon_kind:-unknown}"
+      canon_up="${canon_up:-unknown}"
+      canon_egress="${canon_egress:-unknown}"
+      canon_direct="${canon_direct:-unknown}"
+    fi
+    for ((_l=1; _l<=EXTRA_LANES; _l++)); do
+      _sf="$EGRESS_STATE_DIR/slots/$_l/exit-proxy.json"
+      [ -s "$_sf" ] || continue
+      _sk=""; _seg=""; _sdi=""
+      { IFS= read -r _sk; IFS= read -r _seg; IFS= read -r _sdi; } \
+        < <(jq -r '.kind // "", .egress_ip // "", .direct_ip // ""' "$_sf" 2>/dev/null)
+      _SLOT_KIND["$_l"]="$_sk"
+      _SLOT_EGRESS["$_l"]="$_seg"
+      _SLOT_DIRECT["$_l"]="$_sdi"
+    done
+  fi
 fi
 
 {
+  TZ=UTC0 printf -v _now_iso '%(%Y-%m-%dT%H:%M:%SZ)T' "$NOW"
+  printf '{"updated_at":"%s","slots":[' "$_now_iso"
+  _first_slot=1
   json_escape_var "$canon_kind" _esc_kind
   json_escape_var "$canon_up" _esc_up
   json_escape_var "$canon_egress" _esc_egress
   json_escape_var "$canon_direct" _esc_direct
-  printf '{"lane":0,"provider":"opencode","port":8089,"available":true,"kind":"%s","upstream":"%s","egress_ip":"%s","direct_ip":"%s"}\n' \
+  printf '{"lane":0,"provider":"opencode","port":8089,"available":true,"kind":"%s","upstream":"%s","egress_ip":"%s","direct_ip":"%s"}' \
     "$_esc_kind" "$_esc_up" "$_esc_egress" "$_esc_direct"
+  _first_slot=0
 
   lane=1
   while [ "$lane" -le "$EXTRA_LANES" ]; do
     port=$((BASE_PORT + lane - 1))
     provider="opencode-x${lane}"
     slot_dir="$EGRESS_STATE_DIR/slots/$lane"
-    slot_state="$slot_dir/exit-proxy.json"
     slot_up=""
     if [ -s "$slot_dir/upstream" ]; then
       IFS= read -r slot_up < "$slot_dir/upstream" || true
     fi
-    slot_kind=""; slot_egress=""; slot_direct=""
-    if [ -s "$slot_state" ]; then
-      { IFS= read -r slot_kind; IFS= read -r slot_egress; IFS= read -r slot_direct; } \
-        < <(jq -r '.kind // "", .egress_ip // "", .direct_ip // ""' "$slot_state" 2>/dev/null)
-    fi
+    slot_kind="${_SLOT_KIND["$lane"]:-}"
+    slot_egress="${_SLOT_EGRESS["$lane"]:-}"
+    slot_direct="${_SLOT_DIRECT["$lane"]:-}"
     reason=""
     available=false
     if [ -n "$slot_up" ]; then
@@ -178,17 +231,19 @@ fi
     json_escape_var "$slot_up" _esc_up
     json_escape_var "$slot_egress" _esc_egress
     json_escape_var "$slot_direct" _esc_direct
+    [ "$_first_slot" = 1 ] || printf ','
+    _first_slot=0
     if [ -n "$reason" ]; then
-      printf '{"lane":%s,"provider":"%s","port":%s,"available":%s,"kind":"%s","upstream":"%s","egress_ip":"%s","direct_ip":"%s","reason":"%s"}\n' \
+      printf '{"lane":%s,"provider":"%s","port":%s,"available":%s,"kind":"%s","upstream":"%s","egress_ip":"%s","direct_ip":"%s","reason":"%s"}' \
         "$lane" "$provider" "$port" "$available" "$_esc_kind" "$_esc_up" "$_esc_egress" "$_esc_direct" "$reason"
     else
-      printf '{"lane":%s,"provider":"%s","port":%s,"available":%s,"kind":"%s","upstream":"%s","egress_ip":"%s","direct_ip":"%s"}\n' \
+      printf '{"lane":%s,"provider":"%s","port":%s,"available":%s,"kind":"%s","upstream":"%s","egress_ip":"%s","direct_ip":"%s"}' \
         "$lane" "$provider" "$port" "$available" "$_esc_kind" "$_esc_up" "$_esc_egress" "$_esc_direct"
     fi
     lane=$((lane + 1))
   done
-} | jq -s --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-  '{updated_at: $at, slots: (sort_by(.lane))}' > "$tmp" || exit 1
+  printf ']}\n'
+} > "$tmp" || exit 1
 
 mv -f "$tmp" "$SLOTS_FILE" || exit 1
 chmod 600 "$SLOTS_FILE" 2>/dev/null || true

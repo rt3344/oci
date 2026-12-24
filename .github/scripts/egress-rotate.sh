@@ -19,9 +19,28 @@
 # with target "-" for direct.
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_src="${BASH_SOURCE[0]}"
+case "$_src" in
+  */*) _src_dir="${_src%/*}"; _src_dir="${_src_dir:-/}" ;;
+  *) _src_dir="." ;;
+esac
+case "$_src_dir" in
+  /*) SCRIPT_DIR="$_src_dir" ;;
+  *) SCRIPT_DIR="$PWD/$_src_dir" ;;
+esac
 # shellcheck source=egress-lib.sh
 . "$SCRIPT_DIR/egress-lib.sh"
+
+# R4029: nanosecond clock without forking date in the 50ms batch poll loop.
+_rotate_now_ns_assign() { # <dest-var>
+  local __t="${EPOCHREALTIME:-}"
+  if [ -n "$__t" ]; then
+    __t="${__t//[.,]/}"
+    printf -v "$1" '%s' "$((10#$__t * 1000))"
+  else
+    printf -v "$1" '%s' "$(date +%s%N 2>/dev/null || echo 0)"
+  fi
+}
 
 # R2511: rotate with the same model the real session uses (see
 # egress_probe_model); a big-pickle probe can 200 while deepseek is exhausted.
@@ -82,10 +101,23 @@ if [ "$PROBE_ENGINE" = "zengate" ]; then
   slot_probe_dir() { if [ "${1:-0}" = 0 ]; then printf '%s' "$EGRESS_STATE_DIR/probe"; else printf '%s' "$EGRESS_STATE_DIR/probe$1"; fi; }
   slot_probe_port() { if [ "${1:-0}" = 0 ]; then printf '%s' "$PROBE_PORT_BASE"; else printf '%s' "$((PROBE_PORT_BASE + $1))"; fi; }
   slot_zg_port() { if [ "${1:-0}" = 0 ]; then printf '%s' "$ZG_PORT_BASE"; else printf '%s' "$((ZG_PORT_BASE + $1))"; fi; }
+  _slot_vars() { # <slot>: set _SP_DIR/_SP_PORT/_ZG_PORT in the current shell
+    local i="${1:-0}"
+    if [ "$i" = 0 ]; then
+      _SP_DIR="$EGRESS_STATE_DIR/probe"
+      _SP_PORT="$PROBE_PORT_BASE"
+      _ZG_PORT="$ZG_PORT_BASE"
+    else
+      _SP_DIR="$EGRESS_STATE_DIR/probe$i"
+      _SP_PORT=$((PROBE_PORT_BASE + i))
+      _ZG_PORT=$((ZG_PORT_BASE + i))
+    fi
+  }
   stop_probe_slots() {
     local i pids=()
     for ((i = 0; i < PROBE_SLOTS; i++)); do
-      EGRESS_PROBE_DIR="$(slot_probe_dir "$i")" bash "$SCRIPT_DIR/egress-probe-server.sh" stop 2>/dev/null &
+      _slot_vars "$i"
+      EGRESS_PROBE_DIR="$_SP_DIR" bash "$SCRIPT_DIR/egress-probe-server.sh" stop 2>/dev/null &
       pids+=("$!")
     done
     [ "${#pids[@]}" -gt 0 ] && wait "${pids[@]}" 2>/dev/null || true
@@ -94,15 +126,17 @@ if [ "$PROBE_ENGINE" = "zengate" ]; then
     local want="$1" i
     [ "$want" -ge 1 ] 2>/dev/null || want=1
     for ((i = 0; i < want; i++)); do
-      ( EGRESS_PROBE_DIR="$(slot_probe_dir "$i")" EGRESS_PROBE_PORT="$(slot_probe_port "$i")" \
-        EGRESS_ZENGATE_PORT="$(slot_zg_port "$i")" \
-        bash "$SCRIPT_DIR/egress-probe-server.sh" start >/dev/null 2>&1 ) &
+      _slot_vars "$i"
+      EGRESS_PROBE_DIR="$_SP_DIR" EGRESS_PROBE_PORT="$_SP_PORT" \
+        EGRESS_ZENGATE_PORT="$_ZG_PORT" \
+        bash "$SCRIPT_DIR/egress-probe-server.sh" start >/dev/null 2>&1 &
     done
     wait
     PROBE_SLOTS=0
     for ((i = 0; i < want; i++)); do
-      if EGRESS_PROBE_DIR="$(slot_probe_dir "$i")" EGRESS_PROBE_PORT="$(slot_probe_port "$i")" \
-         EGRESS_ZENGATE_PORT="$(slot_zg_port "$i")" bash "$SCRIPT_DIR/egress-probe-server.sh" ready >/dev/null 2>&1; then
+      _slot_vars "$i"
+      if EGRESS_PROBE_DIR="$_SP_DIR" EGRESS_PROBE_PORT="$_SP_PORT" \
+         EGRESS_ZENGATE_PORT="$_ZG_PORT" bash "$SCRIPT_DIR/egress-probe-server.sh" ready >/dev/null 2>&1; then
         PROBE_SLOTS=$((PROBE_SLOTS + 1))
       else
         break
@@ -110,7 +144,8 @@ if [ "$PROBE_ENGINE" = "zengate" ]; then
     done
     # 停掉“已启动但未计入”的高位 slot，保持 0..PROBE_SLOTS-1 连续可索引。
     for ((i = PROBE_SLOTS; i < want; i++)); do
-      EGRESS_PROBE_DIR="$(slot_probe_dir "$i")" bash "$SCRIPT_DIR/egress-probe-server.sh" stop 2>/dev/null || true
+      _slot_vars "$i"
+      EGRESS_PROBE_DIR="$_SP_DIR" bash "$SCRIPT_DIR/egress-probe-server.sh" stop 2>/dev/null || true
     done
     [ "$PROBE_SLOTS" -ge 1 ]
   }
@@ -201,18 +236,22 @@ echo "rotate: batch probing parallel=$EFF_PARALLEL (zengate slots=$PROBE_SLOTS) 
 # （不能放命令替换里，否则后台进程变成子 shell 的孩子，父进程 wait 不到）。
 rotate_launch_probe() {
   local slot="$1" kind="$2" target="$3" meta="$4" out="$5" ptarget expected=""
-  ptarget="$([ "$kind" = direct ] && echo '' || echo "$target")"
-  local -a envs=()
+  local have_slot=0 _probe_dir="" _zg_port=""
+  if [ "$kind" = direct ]; then ptarget=""; else ptarget="$target"; fi
   if [ "$PROBE_ENGINE" = "zengate" ] && [ "$PROBE_SLOTS" -ge 1 ]; then
-    envs=(EGRESS_PROBE_DIR="$(slot_probe_dir "$slot")" EGRESS_ZENGATE_PORT="$(slot_zg_port "$slot")")
+    have_slot=1
+    _slot_vars "$slot"
+    _probe_dir="$_SP_DIR"
+    _zg_port="$_ZG_PORT"
   fi
   # R3968: each probe writes a `<out>.done` marker when finished so the batch
   # waiter can poll completions and stop slow probes without blocking.
   case "$PROBE_ENGINE" in
     path)
       [ "$DIRECT_IP" != "unknown" ] && expected="$DIRECT_IP"
-      if [ ${#envs[@]} -gt 0 ]; then
-        ( env "${envs[@]}" EGRESS_PREFLIGHT_META="$meta" EGRESS_EXPECTED_IP="$expected" \
+      if [ "$have_slot" = 1 ]; then
+        ( EGRESS_PROBE_DIR="$_probe_dir" EGRESS_ZENGATE_PORT="$_zg_port" \
+          EGRESS_PREFLIGHT_META="$meta" EGRESS_EXPECTED_IP="$expected" \
           bash "$SCRIPT_DIR/egress-preflight-path.sh" "$kind" "$ptarget" "$PREFLIGHT_TMO" > "$out" 2>/dev/null; : > "$out.done" ) &
       else
         ( EGRESS_PREFLIGHT_META="$meta" EGRESS_EXPECTED_IP="$expected" \
@@ -220,8 +259,9 @@ rotate_launch_probe() {
       fi
       ;;
     zengate)
-      if [ ${#envs[@]} -gt 0 ]; then
-        ( env "${envs[@]}" EGRESS_PREFLIGHT_META="$meta" \
+      if [ "$have_slot" = 1 ]; then
+        ( EGRESS_PROBE_DIR="$_probe_dir" EGRESS_ZENGATE_PORT="$_zg_port" \
+          EGRESS_PREFLIGHT_META="$meta" \
           bash "$SCRIPT_DIR/egress-preflight-zengate.sh" "$kind" "$ptarget" "$PREFLIGHT_TMO" > "$out" 2>/dev/null; : > "$out.done" ) &
       else
         ( EGRESS_PREFLIGHT_META="$meta" \
@@ -229,8 +269,9 @@ rotate_launch_probe() {
       fi
       ;;
     *)
-      if [ ${#envs[@]} -gt 0 ]; then
-        ( env "${envs[@]}" EGRESS_PREFLIGHT_META="$meta" \
+      if [ "$have_slot" = 1 ]; then
+        ( EGRESS_PROBE_DIR="$_probe_dir" EGRESS_ZENGATE_PORT="$_zg_port" \
+          EGRESS_PREFLIGHT_META="$meta" \
           bash "$SCRIPT_DIR/egress-preflight.sh" "$kind" "$ptarget" "$PREFLIGHT_TMO" > "$out" 2>/dev/null; : > "$out.done" ) &
       else
         ( EGRESS_PREFLIGHT_META="$meta" \
@@ -400,12 +441,24 @@ rotate_process_candidate() {
   local fail_ttl bl_reason _short_max _ek stable_file trace_tmo _trace_now_ns
   local rem_ns _trace_after_ns
   [ -n "$pid" ] && { wait "$pid" 2>/dev/null || true; }
-  raw=$(cat "$out" 2>/dev/null || true)
+  raw=""
+  [ -r "$out" ] && IFS= read -r raw < "$out" || true
   ra=""; stable_egress=""
   if [ -f "$meta" ]; then
-    ra=$(sed -n 's/^retry_after=//p' "$meta" 2>/dev/null | head -1)
-    # path 预检把稳定出口写在 meta；zengate 的 relay/http 仍走下面的 trace。
-    stable_egress=$(sed -n 's/^egress=//p' "$meta" 2>/dev/null | tail -1)
+    # R4029: pure-bash meta scan replaces sed; static lock keeps retry_after=//p.
+    local _ml _ra_seen=0
+    while IFS= read -r _ml || [ -n "$_ml" ]; do
+      case "$_ml" in
+        retry_after=*)
+          if [ "$_ra_seen" = 0 ]; then
+            ra="${_ml#retry_after=}"
+            _ra_seen=1
+          fi
+          ;;
+        # path 预检把稳定出口写在 meta；zengate 的 relay/http 仍走下面的 trace。
+        egress=*) stable_egress="${_ml#egress=}" ;;
+      esac
+    done < "$meta"
   fi
   rm -f "$out" "$meta" "${out}.done" "${out}.stable"
   code=${raw%%$'\t'*}; why=${raw##*$'\t'}
@@ -421,7 +474,7 @@ rotate_process_candidate() {
       stable_file="$EGRESS_STATE_DIR/stable-rotate.$$.$j"
       trace_tmo="${EGRESS_TRACE_TIMEOUT:-6}"
       case "$trace_tmo" in ''|*[!0-9]*|0) trace_tmo=6 ;; esac
-      _trace_now_ns=$(date +%s%N 2>/dev/null || echo 0)
+      _rotate_now_ns_assign _trace_now_ns
       if [ "$_trace_now_ns" -gt 0 ] 2>/dev/null; then
         rem_ns=$((ROTATE_DEADLINE_NS - _trace_now_ns))
         if [ "$rem_ns" -le 200000000 ] 2>/dev/null; then
@@ -436,7 +489,7 @@ rotate_process_candidate() {
       if [ "$usable" = 1 ] && ! EGRESS_TRACE_TIMEOUT="$trace_tmo" egress_trace_stable "$kind" "$target" 8 > "$stable_file"; then
         echo "rotate: candidate $kind $target passed preflight but egress rotates (saw ${EGRESS_TRACE_SEEN:-?}); skipping: preflight cannot validate the IP the real session will use"
         other_fails=$((other_fails + 1))
-        _trace_after_ns=$(date +%s%N 2>/dev/null || echo 0)
+        _rotate_now_ns_assign _trace_after_ns
         if [ "$_trace_after_ns" -gt 0 ] 2>/dev/null && [ "$_trace_after_ns" -ge "$ROTATE_DEADLINE_NS" ] 2>/dev/null; then
           deadline_hit=1
         fi
@@ -448,7 +501,8 @@ rotate_process_candidate() {
         fi
         usable=0
       elif [ "$usable" = 1 ]; then
-        stable_egress=$(cat "$stable_file")
+        stable_egress=""
+        IFS= read -r stable_egress < "$stable_file" || true
         rm -f "$stable_file"
       fi
     fi
@@ -485,7 +539,8 @@ rotate_process_candidate() {
         fi
         first_usable=$j
         if [ "$grace_ns" = 0 ]; then
-          grace_ns=$(( $(date +%s%N 2>/dev/null || echo 0) + ROTATE_GRACE_MS * 1000000 ))
+          _rotate_now_ns_assign _gnow_ns
+          grace_ns=$(( _gnow_ns + ROTATE_GRACE_MS * 1000000 ))
         fi
       else
         usable_keys+=("$key")
@@ -536,7 +591,7 @@ rotate_process_candidate() {
   fi
   B_PROCESSED[$j]=1
 }
-ROTATE_T0_NS=$(date +%s%N 2>/dev/null || echo 0)
+_rotate_now_ns_assign ROTATE_T0_NS
 ROTATE_DEADLINE_NS=$((ROTATE_T0_NS + ROTATE_BUDGET_S * 1000000000))
 grace_ns=0
 deadline_hit=0
@@ -587,7 +642,7 @@ while [ "$idx" -lt "$n_el" ]; do
     done
     [ "$pending" = 0 ] && break
     batch_ticks=$((batch_ticks + 1))
-    now_ns=$(date +%s%N 2>/dev/null || echo 0)
+    _rotate_now_ns_assign now_ns
     if [ "$first_usable" -ge 0 ]; then
       if { [ "$now_ns" -gt 0 ] && [ "$now_ns" -ge "$grace_ns" ]; } || [ "$batch_ticks" -ge 8 ]; then
         rotate_cleanup_batch_probes "$idx" "$b_end" "stopped slow probe after winner"

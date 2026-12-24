@@ -124,6 +124,18 @@ egress_relay_default_url() {
 # 仓库变量 EGRESS_RELAY_URL 完全不校验。三处都会让桥与 selector 的优先级分叉。
 egress_normalize_relay_url() {
   local url="$1"
+  # R4029: the common printable-ASCII case needs no sed/wc/grep forks. Any
+  # whitespace/control/non-ASCII input still falls through to the original
+  # validation below (single source of truth).
+  case "$url" in
+    http://?*|https://?*)
+      case "$url" in
+        *[!$'\x21'-$'\x7e']*) ;; # space/control/non-ASCII: fall back
+        *)
+          if [ "${#url}" -le 512 ]; then printf '%s\n' "$url"; return 0; fi
+          return 1 ;;
+      esac ;;
+  esac
   # jq 先按 TS 语义裁剪首尾空白并检查原始 JSON 字符串（含 NUL），避免 bash
   # 命令替换吞掉 NUL 后把非法 URL 变成合法 URL。
   url=$(printf '%s' "$url" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
@@ -144,6 +156,36 @@ egress_normalize_relay_url() {
 
 egress_relay_url_from_pref() {
   [ -s "$EGRESS_RELAY_PREF_FILE" ] || return 1
+  # R4029: menu preferences are tiny flat JSON objects, and selector/rotate
+  # source this lib many times per run. Handle the plain single-line
+  # `{"url":"..."}` shape with builtins first; escaped/pretty/Unicode content
+  # still goes through the original jq path below (single source of truth).
+  local -a _pref_lines=()
+  mapfile -t _pref_lines < "$EGRESS_RELAY_PREF_FILE" 2>/dev/null || return 1
+  if [ "${#_pref_lines[@]}" -eq 1 ]; then
+    local _pref_raw="${_pref_lines[0]}"
+    case "$_pref_raw" in
+      '{"url":"'*'"}')
+        local _pref_val="${_pref_raw#'{"url":"'}"
+        _pref_val="${_pref_val%'"}'}"
+        case "$_pref_val" in
+          *[\"\\]*) ;; # escapes/quotes: fall through to jq
+          *[!$'\x20'-$'\x7e']*) ;; # non-ASCII/control: fall through to jq
+          *)
+            while [[ "$_pref_val" == ' '* ]]; do _pref_val="${_pref_val# }"; done
+            while [[ "$_pref_val" == *' ' ]]; do _pref_val="${_pref_val% }"; done
+            if [ -n "$_pref_val" ] && [ "${#_pref_val}" -le 512 ] \
+               && [[ "$_pref_val" == http://?* || "$_pref_val" == https://?* ]] \
+               && [[ "$_pref_val" != *' '* ]]; then
+              printf '%s\n' "$_pref_val"
+              return 0
+            fi
+            return 1
+            ;;
+        esac
+        ;;
+    esac
+  fi
   command -v jq >/dev/null 2>&1 || return 1
   local url
   # R2998：控制字符（尤其 NUL）必须在 jq 侧判定，不能等 bash 命令替换吞掉。
@@ -189,11 +231,12 @@ fi
 # the same parse; a format change that silently yields zero relays would
 # degrade every hot switch to direct-only.
 egress_normalize_hostport() {
-  tr -d '\r' < "$1" \
-    | sed 's/#.*//' \
-    | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
-    | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}$' \
-    | awk '!seen[$0]++' || true
+  awk '{
+    gsub(/\r/, "")
+    sub(/#.*/, "")
+    sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "")
+    if ($0 ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}$/ && !seen[$0]++) print
+  }' "$1" || true
 }
 
 # R3163（运营者：「全池均匀随机」）：从**全量**归一化候选池中均匀抽 N 条，
@@ -241,8 +284,10 @@ egress_append_relay_candidates() {
   local mode keys tmp
   limit="$(egress_relay_sample_size "$limit")"
   mode="$(egress_relay_sample_mode "${EGRESS_RELAY_SAMPLE_MODE:-}")"
-  keys=$(mktemp) || return 1
-  tmp=$(mktemp) || { rm -f "$keys"; return 1; }
+  keys="${out}.keys.$$"
+  tmp="${out}.tmp.$$"
+  : > "$keys" || return 1
+  : > "$tmp" || { rm -f "$keys"; return 1; }
   egress_bl_active_keys "$keys"
   egress_normalize_hostport "$raw" | egress_filter_blacklisted_relays "$keys" > "$tmp"
   if [ "$mode" = "head" ]; then
@@ -298,8 +343,12 @@ egress_shuffle_candidates_file() {
   mv -f "$tmp" "$file"
 }
 
-egress_now() { date +%s; }
-egress_iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+egress_now() { printf '%(%s)T\n' -1; }
+egress_iso() {
+  local _egress_iso
+  TZ=UTC0 printf -v _egress_iso '%(%Y-%m-%dT%H:%M:%SZ)T' -1
+  printf '%s\n' "$_egress_iso"
+}
 
 # R3073: whole-direct edge-block marker (see EGRESS_DIRECT_BLOCK above).
 # egress_direct_edge_blocked -> 0 while the marker is active, 1 otherwise.
@@ -433,9 +482,11 @@ egress_bl_active_keys() {
 # select-proxy.sh / egress-rotate.sh 的 egress_bl_has_egress 再拦一次（R3154）。
 # 本过滤只负责「随机抽的 220 条本身不带黑名单条目」。
 egress_filter_blacklisted_relays() {
-  local keys="$1"
+  local keys="$1" line
   if [ ! -s "$keys" ]; then
-    cat
+    while IFS= read -r line || [ -n "$line" ]; do
+      printf '%s\n' "$line"
+    done
     return 0
   fi
   awk 'NR == FNR { bl[$0] = 1; next }
@@ -838,14 +889,26 @@ EGRESS_TRACE_SEEN=""
 # 返回 IP 时仍判稳定；selector 会接受一个实际几乎不可用的 relay，真实回合连续
 # transport 失败后停轮。任一 `unreachable` 都必须失败（由调用方归因为 transport）。
 egress_trace_stable_from() {
-  local vals="$1" uniq
+  local vals="$1" rest item first=""
   case ",$vals," in
     *,unreachable,*) return 1 ;;
   esac
-  uniq=$(printf '%s\n' "$vals" | tr ',' '\n' | grep -v '^$' | sort -u)
-  [ -n "$uniq" ] || return 1
-  [ "$(printf '%s\n' "$uniq" | wc -l)" -eq 1 ] || return 1
-  printf '%s\n' "$uniq"
+  rest="$vals"
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      *,*) item="${rest%%,*}"; rest="${rest#*,}" ;;
+      *) item="$rest"; rest="" ;;
+    esac
+    if [ -n "$item" ]; then
+      if [ -z "$first" ]; then
+        first="$item"
+      elif [ "$item" != "$first" ]; then
+        return 1
+      fi
+    fi
+  done
+  [ -n "$first" ] || return 1
+  printf '%s\n' "$first"
 }
 egress_trace_stable() {
   local kind="$1" target="${2:-}" samples="${3:-8}" tmo="${EGRESS_TRACE_TIMEOUT:-6}"

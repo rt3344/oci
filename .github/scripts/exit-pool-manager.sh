@@ -37,7 +37,15 @@
 # and by an operator who wants one immediate provisioning/patrol pass.
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_src="${BASH_SOURCE[0]}"
+case "$_src" in
+  */*) _src_dir="${_src%/*}"; _src_dir="${_src_dir:-/}" ;;
+  *) _src_dir="." ;;
+esac
+case "$_src_dir" in
+  /*) SCRIPT_DIR="$_src_dir" ;;
+  *) SCRIPT_DIR="$PWD/$_src_dir" ;;
+esac
 RUNNER_TEMP="${RUNNER_TEMP:-/tmp}"
 EGRESS_STATE_DIR="${EGRESS_STATE_DIR:-$RUNNER_TEMP/egress}"
 # R3803: IPv6 exit keys must use the same normalization as write-exit-slots.sh
@@ -92,7 +100,11 @@ case "$CLAIM_TTL" in ''|*[!0-9]*) CLAIM_TTL=600 ;; esac
 # Test seam: the offline regression points this at a stub selector.
 SELECT_EXTRA="${EGRESS_EXTRA_SELECT_SCRIPT:-$SCRIPT_DIR/select-extra-egress.sh}"
 
-log() { printf '%s [%s] %s\n' "$(date -u +%H:%M:%S)" "$LOG_PREFIX" "$*"; }
+log() {
+  local _ts
+  TZ=UTC0 printf -v _ts '%(%H:%M:%S)T' -1
+  printf '%s [%s] %s\n' "$_ts" "$LOG_PREFIX" "$*"
+}
 
 # R3789: a `mode:"rotate"` request asks for a *different* upstream on a lane
 # that already has one (the 429 evidence path in the bridge). Older requests
@@ -117,7 +129,7 @@ fresh_marker() { # <path> <max-age-seconds>
   local f="$1" max="$2" mt now
   [ -e "$f" ] || return 1
   mt=$(stat -c %Y "$f" 2>/dev/null) || return 1
-  now=$(date +%s)
+  printf -v now '%(%s)T' -1
   [ $((now - mt)) -lt "$max" ]
 }
 
@@ -140,8 +152,7 @@ lane_claimed() { # <lane>; a fresh claim means a session still owns the lane
 lane_has_upstream() { [ -s "$EGRESS_STATE_DIR/slots/$1/upstream" ]; }
 
 request_lane() { # <request-path> -> prints lane or nothing
-  local name l
-  name=$(basename "$1")
+  local name="${1##*/}" l
   l=${name#lane-}
   l=${l%.json}
   case "$l" in ''|*[!0-9]*) return 1 ;; esac
@@ -175,7 +186,9 @@ select_lane() { # <lane> [rotate]
   : > "$slot_dir/provisioning"
   write_slots
   if [ "$rotate" = "1" ]; then
-    log "rotating lane=$lane port=$port provider=$provider old=$(head -n 1 "$slot_dir/upstream" 2>/dev/null) probe=$preflight max=$max_tries"
+    local _old_up=""
+    [ -s "$slot_dir/upstream" ] && IFS= read -r _old_up < "$slot_dir/upstream" || true
+    log "rotating lane=$lane port=$port provider=$provider old=$_old_up probe=$preflight max=$max_tries"
   else
     log "provisioning lane=$lane port=$port provider=$provider"
   fi
@@ -198,7 +211,10 @@ select_lane() { # <lane> [rotate]
     # R3968: publish immediately so the bridge / auto-continue file watch sees
     # the new exit without waiting for the periodic refresh.
     write_slots
-    log "lane=$lane ready upstream=$(head -n 1 "$slot_dir/upstream" 2>/dev/null) egress=$(jq -r '.egress_ip // "unknown"' "$slot_dir/exit-proxy.json" 2>/dev/null || echo unknown)"
+    local _new_up="" _new_eg="unknown"
+    IFS= read -r _new_up < "$slot_dir/upstream" || true
+    _new_eg=$(jq -r '.egress_ip // "unknown"' "$slot_dir/exit-proxy.json" 2>/dev/null || echo unknown)
+    log "lane=$lane ready upstream=$_new_up egress=$_new_eg"
     return 0
   fi
   : > "$slot_dir/select-failed"
@@ -211,51 +227,68 @@ select_lane() { # <lane> [rotate]
 }
 
 process_requests() {
-  local changed=0 f lane slot_dir mode from cur
+  local changed=0 f lane slot_dir mode from cur _ln _suffix
   [ -d "$REQUEST_DIR" ] || return 0
-  # Stable order: lane 1..N, so the operator sees a predictable provisioning
-  # queue even when several bots request at once.
-  for f in $(ls -1 "$REQUEST_DIR"/lane-*.json 2>/dev/null | sort -V); do
-    [ -e "$f" ] || continue
-    lane=$(request_lane "$f") || { rm -f "$f"; continue; }
-    slot_dir="$EGRESS_STATE_DIR/slots/$lane"
-    mode=$(request_field "$f" mode)
-    from=$(request_field "$f" from)
-    if lane_has_upstream "$lane"; then
-      if [ "$mode" = "rotate" ]; then
-        # R3789: rotate only if the lane is still on the upstream that
-        # requested the rotation. Another actor (or an earlier pass) may have
-        # already moved it; deleting then avoids rotating twice.
-        cur=$(head -n 1 "$slot_dir/upstream" 2>/dev/null || true)
-        if [ -n "$from" ] && [ "$cur" != "$from" ]; then
+  # R4029: stable numeric lane order without ls|sort subprocesses. Invalid
+  # names and out-of-range lanes are swept after valid lanes are processed.
+  for ((_ln=1; _ln<=EXTRA_LANES; _ln++)); do
+    f="$REQUEST_DIR/lane-${_ln}.json"
+    if [ -e "$f" ]; then
+      lane="$_ln"
+      slot_dir="$EGRESS_STATE_DIR/slots/$lane"
+      mode=""; from=""
+      {
+        IFS= read -r mode || true
+        IFS= read -r from || true
+      } < <(jq -r '(.mode // ""), (.from // "")' "$f" 2>/dev/null)
+      if lane_has_upstream "$lane"; then
+        if [ "$mode" = "rotate" ]; then
+          # R3789: rotate only if the lane is still on the upstream that
+          # requested the rotation. Another actor (or an earlier pass) may have
+          # already moved it; deleting then avoids rotating twice.
+          cur=""
+          [ -s "$slot_dir/upstream" ] && IFS= read -r cur < "$slot_dir/upstream" || true
+          if [ -n "$from" ] && [ "$cur" != "$from" ]; then
+            rm -f "$f"
+            changed=1
+            continue
+          fi
+        else
+          # Already provisioned (another bot asked first): satisfied.
           rm -f "$f"
           changed=1
           continue
         fi
-      else
-        # Already provisioned (another bot asked first): satisfied.
+      fi
+      if ! fresh_marker "$f" "$REQUEST_MAX_AGE"; then
+        log "dropping stale request lane=$lane"
         rm -f "$f"
         changed=1
         continue
       fi
-    fi
-    if ! fresh_marker "$f" "$REQUEST_MAX_AGE"; then
-      log "dropping stale request lane=$lane"
-      rm -f "$f"
+      # R3968: explicit rotate always re-runs the real zengate probe, even if a
+      # previous attempt lost the lane state (old selector deleted upstream on
+      # failure and this path used to downgrade to zero-message provisioning).
+      # Its failure cooldown is short so the 10s recovery budget can retry.
+      if [ "$mode" = "rotate" ]; then
+        fresh_marker "$slot_dir/select-failed" "$ROTATE_FAIL_COOLDOWN" && continue
+        select_lane "$lane" 1 || true
+      else
+        fresh_marker "$slot_dir/select-failed" "$FAIL_COOLDOWN" && continue
+        select_lane "$lane" || true
+      fi
       changed=1
-      continue
     fi
-    # R3968: explicit rotate always re-runs the real zengate probe, even if a
-    # previous attempt lost the lane state (old selector deleted upstream on
-    # failure and this path used to downgrade to zero-message provisioning).
-    # Its failure cooldown is short so the 10s recovery budget can retry.
-    if [ "$mode" = "rotate" ]; then
-      fresh_marker "$slot_dir/select-failed" "$ROTATE_FAIL_COOLDOWN" && continue
-      select_lane "$lane" 1 || true
-    else
-      fresh_marker "$slot_dir/select-failed" "$FAIL_COOLDOWN" && continue
-      select_lane "$lane" || true
-    fi
+  done
+  for f in "$REQUEST_DIR"/lane-*.json; do
+    [ -e "$f" ] || continue
+    _suffix="${f##*/lane-}"
+    _suffix="${_suffix%.json}"
+    case "$_suffix" in
+      ''|0*|*[!0-9]*) ;;
+      *) [ "$_suffix" -ge 1 ] && [ "$_suffix" -le "$EXTRA_LANES" ] && continue ;;
+    esac
+    rm -f "$f"
     changed=1
   done
   [ "$changed" = 1 ] && write_slots
@@ -280,7 +313,8 @@ patrol_idle_quota_lanes() {
     fresh_marker "$slot_dir/select-failed" "$FAIL_COOLDOWN" && { lane=$((lane + 1)); continue; }
     fresh_marker "$slot_dir/last-rotate" "$PATROL_COOLDOWN" && { lane=$((lane + 1)); continue; }
     lane_claimed "$lane" && { lane=$((lane + 1)); continue; }
-    up=$(head -n 1 "$slot_dir/upstream" 2>/dev/null || true)
+    up=""
+    [ -s "$slot_dir/upstream" ] && IFS= read -r up < "$slot_dir/upstream" || true
     eg=$(jq -r '.egress_ip // ""' "$slot_dir/exit-proxy.json" 2>/dev/null || true)
     if quota_blocked_slot "$up" "$eg"; then
       state_backup=""

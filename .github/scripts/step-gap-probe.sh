@@ -57,7 +57,7 @@ RUN_LOG="${STEP_GAP_RUN_LOG:-${RUNNER_TEMP:-/tmp}/opencode-run.log}"
 HOST_LOG="${STEP_GAP_HOST_LOG:-$HOME/.local/share/opencode/log/opencode.log}"
 # R3864: 与桥/run-opencode 同源（AC_TAP_PATH），避免采样器读死默认路径。
 PLUGIN_LOG="${STEP_GAP_PLUGIN_LOG:-${AC_TAP_PATH:-/tmp/opencode/v2plugin.log}}"
-mkdir -p "$OUT" 2>/dev/null || exit 0
+[ -d "$OUT" ] || mkdir -p "$OUT" 2>/dev/null || exit 0
 
 scan() {
   STEP_GAP_DB="$DB" python3 - "$THRESHOLD" "$NO_START_THRESHOLD" "$ACTIVE_WINDOW" "${NOW_OVERRIDE:-}" <<'PY'
@@ -175,9 +175,14 @@ proc_rss_kb() { # <status-path>
 
 capture() {
   local sid="$1" seq="$2" reason="$3" idle="$4" finish="$5"
-  local file epoch pid t
+  local file epoch _ts _hms _gs_iso _lo _hi _hits _px
   local pids="" pids_csv="" pid_list=""
-  epoch=${NOW_OVERRIDE:-$(date +%s)}
+  if [ -n "$NOW_OVERRIDE" ]; then
+    epoch="$NOW_OVERRIDE"
+  else
+    printf -v epoch '%(%s)T' -1
+  fi
+  TZ=UTC0 printf -v _ts '%(%Y-%m-%dT%H:%M:%SZ)T' -1
   file="$OUT/gap-${sid}-${seq}-${epoch}.txt"
   # Resolve the host PID set once: process, thread, socket and child sections
   # all describe the same snapshot and previously re-ran pgrep per section.
@@ -186,15 +191,14 @@ capture() {
     pids_csv="${pids//$'\n'/,}"
     pid_list="$pids"
   fi
-  {
-    printf 'ts=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    printf 'session=%s seq=%s reason=%s idle=%ss finish=%s\n' "$sid" "$seq" "$reason" "$idle" "$finish"
-    printf 'probe=step-gap-interval=%ss threshold=%ss no-start=%ss\n' "$INTERVAL" "$THRESHOLD" "$NO_START_THRESHOLD"
-    printf '\n[db last messages]\n'
-    STEP_GAP_DB="$DB" python3 - "$sid" "$seq" <<'PY'
+  # R4029: one Python process supplies both DB sections (last messages + kv
+  # keys) instead of spawning Python twice per capture.
+  local _py_out _py_db="" _py_kv="" _py_line _py_sec=""
+  _py_out=$(STEP_GAP_DB="$DB" python3 - "$sid" "$seq" <<'PY'
 import json, os, sqlite3, sys
 db = os.environ["STEP_GAP_DB"]
 sid, seq = sys.argv[1], int(sys.argv[2])
+print("@@STEP_GAP_DB_BEGIN@@")
 con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
 rows = con.execute(
     "select seq, type, time_created, time_updated, data from session_message where session_id=? order by seq",
@@ -216,7 +220,34 @@ for rseq, typ, tc, tu, raw in rows[-8:]:
         f" time_created={tc} time_updated={tu} {' '.join(parts)}"
         f" tokens_in={toks.get('input', '-')} tokens_out={toks.get('output', '-')}"
     )
+print("@@STEP_GAP_DB_END@@")
+print("@@STEP_GAP_KV_BEGIN@@")
+try:
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+    for key, n in con.execute("select key, length(value) from kv order by key limit 40"):
+        print(f"  {key} bytes={n}")
+except Exception as e:
+    print(f"  unavailable: {e.__class__.__name__}")
+print("@@STEP_GAP_KV_END@@")
 PY
+)
+  while IFS= read -r _py_line; do
+    case "$_py_line" in
+      '@@STEP_GAP_DB_BEGIN@@') _py_sec=db; continue ;;
+      '@@STEP_GAP_DB_END@@') _py_sec=""; continue ;;
+      '@@STEP_GAP_KV_BEGIN@@') _py_sec=kv; continue ;;
+      '@@STEP_GAP_KV_END@@') _py_sec=""; continue ;;
+    esac
+    if [ "$_py_sec" = "db" ]; then _py_db+="$_py_line"$'\n'
+    elif [ "$_py_sec" = "kv" ]; then _py_kv+="$_py_line"$'\n'
+    fi
+  done <<< "$_py_out"
+  {
+    printf 'ts=%s\n' "$_ts"
+    printf 'session=%s seq=%s reason=%s idle=%ss finish=%s\n' "$sid" "$seq" "$reason" "$idle" "$finish"
+    printf 'probe=step-gap-interval=%ss threshold=%ss no-start=%ss\n' "$INTERVAL" "$THRESHOLD" "$NO_START_THRESHOLD"
+    printf '\n[db last messages]\n'
+    printf '%s' "$_py_db"
     printf '\n[process]\n'
     local any=0 comm="" state="" threads=0 rss=""
     for pid in $pid_list; do
@@ -234,7 +265,7 @@ PY
     done
     [ "$any" = 1 ] || echo 'no opencode process found'
     printf '\n[threads (tid comm state wchan)]\n'
-    local tstat trest wchan=""
+    local tstat trest wchan="" tcount=0
     for pid in $pid_list; do
       for t in "/proc/$pid/task"/*; do
         [ -d "$t" ] || continue
@@ -246,8 +277,10 @@ PY
         fi
         [ -r "$t/wchan" ] && IFS= read -r wchan < "$t/wchan" || wchan=""
         printf '  %s %s %s %s\n' "${t##*/}" "$comm" "$state" "$wchan"
+        tcount=$((tcount + 1))
+        [ "$tcount" -ge 80 ] && break 2
       done
-    done | head -80
+    done
     local ss_out="" ss_re=""
     if command -v ss >/dev/null 2>&1 && [ -n "$pids_csv" ]; then
       # One tcpinfo listing feeds both socket sections; the basic rows are the
@@ -282,19 +315,23 @@ PY
     fi
     printf '\n[host log tail (session)]\n'
     if [ -s "$HOST_LOG" ]; then
-      grep -a "sessionID=$sid" "$HOST_LOG" 2>/dev/null | tail -12 | cut -c1-400
+      awk -v pat="sessionID=$sid" 'index($0, pat) { n++; buf[n % 12] = substr($0, 1, 400) }
+        END { start = (n > 12 ? n - 11 : 1); for (i = start; i <= n; i++) print buf[i % 12] }' "$HOST_LOG" 2>/dev/null
     else
       echo 'no host log'
     fi
     printf '\n[plugin log tail (session)]\n'
     if [ -s "$PLUGIN_LOG" ]; then
-      grep -a -e "$sid" -e "${sid:0:12}" "$PLUGIN_LOG" 2>/dev/null | tail -15 | cut -c1-400
+      awk -v a="$sid" -v b="${sid:0:12}" 'index($0, a) || index($0, b) { n++; buf[n % 15] = substr($0, 1, 400) }
+        END { start = (n > 15 ? n - 14 : 1); for (i = start; i <= n; i++) print buf[i % 15] }' "$PLUGIN_LOG" 2>/dev/null
     else
       echo 'no plugin log'
     fi
     printf '\n[run log tail]\n'
     if [ -s "$RUN_LOG" ]; then
-      tail -20 "$RUN_LOG" 2>/dev/null | cut -c1-300
+      local _tail_line
+      while IFS= read -r _tail_line; do printf '%s\n' "${_tail_line:0:300}"; done \
+        < <(tail -20 "$RUN_LOG" 2>/dev/null)
     else
       echo 'no run log'
     fi
@@ -303,60 +340,65 @@ PY
     # 有行 → 空档开始时确实发过请求（随后静默 = 上游 retry-after/停流）；没有行 → 本地等待。
     printf '\n[proxy window around gap start]\n'
     _px="${STEP_GAP_PROXY_LOG:-${EGRESS_STATE_DIR:-}/proxy.log}"
-    local _gs _lo _hi _hits
-    _gs=$((epoch - ${idle%%.*}))
-    _lo=$(date -u -d "@$((_gs - 10))" +%Y-%m-%dT%H:%M:%S 2>/dev/null || true)
-    _hi=$(date -u -d "@$((_gs + 40))" +%Y-%m-%dT%H:%M:%S 2>/dev/null || true)
+    local _gs=$((epoch - ${idle%%.*}))
+    TZ=UTC0 printf -v _lo '%(%Y-%m-%dT%H:%M:%S)T' "$((_gs - 10))" 2>/dev/null || _lo=""
+    TZ=UTC0 printf -v _hi '%(%Y-%m-%dT%H:%M:%S)T' "$((_gs + 40))" 2>/dev/null || _hi=""
     if [ -s "$_px" ] && [ -n "$_lo" ] && [ -n "$_hi" ]; then
-      _hits=$(awk -v lo="$_lo" -v hi="$_hi" 'NF > 1 { ts = $2; sub(/Z$/, "", ts); if (ts >= lo && ts <= hi) print }' "$_px" 2>/dev/null | head -40)
+      _hits=$(awk -v lo="$_lo" -v hi="$_hi" 'NF > 1 { ts = $2; sub(/Z$/, "", ts); if (ts >= lo && ts <= hi && ++n <= 40) print substr($0, 1, 300) }' "$_px" 2>/dev/null)
+      TZ=UTC0 printf -v _gs_iso '%(%Y-%m-%dT%H:%M:%SZ)T' "$_gs" 2>/dev/null || _gs_iso=""
       if [ -n "$_hits" ]; then
-        printf 'gap_start=%s window=%s..%s\n' "$(date -u -d "@$_gs" +%Y-%m-%dT%H:%M:%SZ)" "$_lo" "$_hi"
-        printf '%s\n' "$_hits" | cut -c1-300
+        printf 'gap_start=%s window=%s..%s\n' "$_gs_iso" "$_lo" "$_hi"
+        printf '%s\n' "$_hits"
       else
-        printf 'gap_start=%s window=%s..%s: no proxy traffic near gap start\n' \
-          "$(date -u -d "@$_gs" +%Y-%m-%dT%H:%M:%SZ)" "$_lo" "$_hi"
+        printf 'gap_start=%s window=%s..%s: no proxy traffic near gap start\n' "$_gs_iso" "$_lo" "$_hi"
       fi
     else
       echo 'no proxy log'
     fi
     printf '\n[egress proxy log tail]\n'
     if [ -s "$_px" ]; then
-      tail -25 "$_px" 2>/dev/null | cut -c1-300
+      while IFS= read -r _tail_line; do printf '%s\n' "${_tail_line:0:300}"; done \
+        < <(tail -25 "$_px" 2>/dev/null)
     else
       echo 'no proxy log'
     fi
     printf '\n[host log tail (global)]\n'
     if [ -s "$HOST_LOG" ]; then
-      tail -25 "$HOST_LOG" 2>/dev/null | cut -c1-400
+      while IFS= read -r _tail_line; do printf '%s\n' "${_tail_line:0:400}"; done \
+        < <(tail -25 "$HOST_LOG" 2>/dev/null)
     else
       echo 'no host log'
     fi
     printf '\n[kv keys]\n'
-    STEP_GAP_DB="$DB" python3 - <<'PY'
-import os, sqlite3
-try:
-    con = sqlite3.connect(f"file:{os.environ['STEP_GAP_DB']}?mode=ro", uri=True, timeout=2)
-    for key, n in con.execute("select key, length(value) from kv order by key limit 40"):
-        print(f"  {key} bytes={n}")
-except Exception as e:
-    print(f"  unavailable: {e.__class__.__name__}")
-PY
+    printf '%s' "$_py_kv"
   } > "$file" 2>&1
+  TZ=UTC0 printf -v _hms '%(%H:%M:%S)T' -1
   printf '%s session=%s seq=%s %s idle=%ss file=%s\n' \
-    "$(date -u +%H:%M:%S)" "$sid" "$seq" "$reason" "$idle" "$(basename "$file")" >> "$OUT/index.log"
+    "$_hms" "$sid" "$seq" "$reason" "$idle" "${file##*/}" >> "$OUT/index.log"
   printf '%s\t%s\n' "$epoch" "$seq" > "$OUT/.last-${sid}"
 }
 
-count_captures() { wc -l < "$OUT/index.log" 2>/dev/null | tr -cd '0-9'; }
+count_captures() {
+  local n=0 line
+  [ -r "$OUT/index.log" ] || { printf '0'; return 0; }
+  while IFS= read -r line || [ -n "$line" ]; do n=$((n + 1)); done < "$OUT/index.log"
+  printf '%s' "$n"
+}
 
-touch "$OUT/index.log"
+[ -e "$OUT/index.log" ] || : > "$OUT/index.log"
 while true; do
-  NOW_EPOCH=${NOW_OVERRIDE:-$(date +%s)}
+  if [ -n "$NOW_OVERRIDE" ]; then
+    NOW_EPOCH="$NOW_OVERRIDE"
+  else
+    printf -v NOW_EPOCH '%(%s)T' -1
+  fi
   while IFS=$'\t' read -r sid seq reason idle finish; do
     [ -n "$sid" ] || continue
     last_file="$OUT/.last-${sid}"
     n_file="$OUT/.count-${sid}"
-    n=$(tr -cd '0-9' < "$n_file" 2>/dev/null | head -c 6); n=${n:-0}
+    n=""
+    [ -r "$n_file" ] && n=$(<"$n_file")
+    n=${n//[!0-9]/}; n=${n:0:6}; n=${n:-0}
     [ "$n" -ge "$MAX_PER_SESSION" ] && continue
     total=$(count_captures); total=${total:-0}
     [ "$total" -ge "$MAX_TOTAL" ] && continue

@@ -186,10 +186,33 @@ log() { printf '%s %s\n' "$(egress_iso)" "$*" | redact_watch >> "$WATCH_LOG"; }
 # can still be stale after a previous run's state was restored; drop anything
 # older than the selection this run.
 line_epoch() {
-  local ts
-  ts=$(printf '%s' "$1" | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z' | head -1)
-  [ -n "$ts" ] || return 1
-  date -u -d "$ts" +%s 2>/dev/null || return 1
+  # R4029: parse the first ISO-8601 UTC timestamp with builtins (no grep/date
+  # fork per log line); invalid calendar fields fail like `date -d` did.
+  local ts re='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z'
+  local y m d hh mm ss dim leap era yoe doy doe days
+  [[ "$1" =~ $re ]] || return 1
+  ts="${BASH_REMATCH[0]}"
+  y=$((10#${ts:0:4})); m=$((10#${ts:5:2})); d=$((10#${ts:8:2}))
+  hh=$((10#${ts:11:2})); mm=$((10#${ts:14:2})); ss=$((10#${ts:17:2}))
+  [ "$m" -ge 1 ] && [ "$m" -le 12 ] || return 1
+  [ "$hh" -le 23 ] && [ "$mm" -le 59 ] && [ "$ss" -le 59 ] || return 1
+  case "$m" in
+    4|6|9|11) dim=30 ;;
+    2)
+      leap=0
+      [ $((y % 4)) -eq 0 ] && { [ $((y % 100)) -ne 0 ] || [ $((y % 400)) -eq 0 ]; } && leap=1
+      dim=$((leap ? 29 : 28)) ;;
+    *) dim=31 ;;
+  esac
+  [ "$d" -ge 1 ] && [ "$d" -le "$dim" ] || return 1
+  # Howard Hinnant civil-to-days (UTC), same result as `date -u -d ... +%s`.
+  [ "$m" -le 2 ] && y=$((y - 1))
+  era=$((y / 400))
+  yoe=$((y - era * 400))
+  doy=$(((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1))
+  doe=$((yoe * 365 + yoe / 4 - yoe / 100 + doy))
+  days=$((era * 146097 + doe - 719468))
+  printf '%s\n' $((days * 86400 + hh * 3600 + mm * 60 + ss))
 }
 
 if [ -f "$EGRESS_STATE_FILE" ]; then
@@ -897,15 +920,18 @@ esac
 
 # handle_quota <line>
 handle_quota() {
-  local line="$1" now err_up err_provider err_at msg_at msg_at_epoch retry_after ttl cur_egress sid user_initiated continuation sid_prefix ev_path ev_run ev_matches ev_count
+  local line="$1" now err_up err_provider err_at msg_at msg_at_epoch retry_after ttl cur_egress sid user_initiated continuation sid_prefix ev_path ev_run ev_matches ev_count _ev_line
+  user_initiated=""; continuation=""
   now=$(egress_now)
+  # R4029: plugin log lines are single-line structured fields; extract them
+  # with bash regex instead of one sed/grep/date process per field per line.
   # R2795: a real user turn's 429 is not a stale synthetic prompt. The plugin
   # emits this flag; only `true` bypasses the stopped-Bot ignore gate below.
-  user_initiated=$(printf '%s' "$line" | sed -nE 's/.*user_initiated=(true|false).*/\1/p' | head -1)
+  [[ "$line" =~ .*user_initiated=(true|false).* ]] && user_initiated="${BASH_REMATCH[1]}"
   # R2886: a rollover continuation / CI recovery prompt is synthetic, but it is
   # the work currently in flight. Ignoring its 429 leaves the whole round stuck
   # until the operator sends a real message (2026-11-21 10:44→10:56, bot5+bot6).
-  continuation=$(printf '%s' "$line" | sed -nE 's/.*continuation=(true|false).*/\1/p' | head -1)
+  [[ "$line" =~ .*continuation=(true|false).* ]] && continuation="${BASH_REMATCH[1]}"
 
   # R2566 (operator priority: still widespread 429 after a 200 preflight):
   # only the structured quota line emitted by auto-continue is evidence. Other
@@ -913,14 +939,14 @@ handle_quota() {
   # -> RECOVER`, tg-bridge error cards), and treating them as quota made three
   # fresh relays look exhausted at ~63s in R2565. Require the explicit source
   # marker plus positive this_run=true; unverifiable lines are ignored.
-  if ! printf '%s' "$line" | grep -q 'src=auto-continue'; then
+  [[ "$line" == *'src=auto-continue'* ]] || {
     log "quota-like line without src=auto-continue; ignoring for stop/blacklist: ${line:0:220}"
     return 0
-  fi
-  if ! printf '%s' "$line" | grep -q 'this_run=true'; then
+  }
+  [[ "$line" == *'this_run=true'* ]] || {
     log "stale/unattributed quota line (this_run!=true); ignoring"
     return 0
-  fi
+  }
   # R3770: a 429 on an extra provider lane (`opencode-xN`) proves only that
   # lane's upstream is exhausted. The canonical 8089 egress (provider
   # `opencode`) may still be healthy; treating this as canonical quota would
@@ -929,20 +955,22 @@ handle_quota() {
   # R3872: the plugin log line is comma-separated, so `provider_id=opencode-x12,`
   # is the real shape. Excluding the comma keeps the alias-lane guard matching
   # instead of treating the lane 429 as canonical egress evidence.
-  err_provider=$(printf '%s' "$line" | sed -nE 's/.*provider_id=([^ ,)]+).*/\1/p' | head -1)
-  if printf '%s' "$err_provider" | grep -qE '^opencode-x[0-9]+$'; then
+  err_provider=""
+  [[ "$line" =~ .*provider_id=([^\ ,\)]+).* ]] && err_provider="${BASH_REMATCH[1]}"
+  if [[ "$err_provider" =~ ^opencode-x[0-9]+$ ]]; then
     log "quota 429 on extra exit provider=$err_provider; not canonical egress evidence; ignoring for stop/blacklist"
     # R3955 (operator: "额外出口连续 429 按 R2915 在第二次连续 429 时触发换 IP + 换会话"):
     # the lane 429 must still feed the per-session rollover decision. Only this
     # session is evaluated (an earlier first-429 session on another lane must
     # not hide it), and no canonical stop/blacklist/record path is touched.
-    sid=$(printf '%s' "$line" | sed -nE 's/.*session=([^ ,)]+).*/\1/p' | head -1)
+    sid=""
+    [[ "$line" =~ .*session=([^\ ,\)]+).* ]] && sid="${BASH_REMATCH[1]}"
     # R3967: plugin logs redact session ids to their 8-char prefix (`ses_abcd…`).
     # The full id exists only in durable 429 evidence, so a truncated log id is
     # resolved from that file and only when the prefix + provider + current run
     # identify exactly ONE session. Missing/ambiguous evidence fails closed (no
     # writer call, no guessing); a complete valid id keeps the direct path.
-    if printf '%s' "$sid" | grep -Eq '^ses_[A-Za-z0-9_-]+…$'; then
+    if [[ "$sid" == ses_*… ]]; then
       sid_prefix=${sid%…}
       ev_path=${QUOTA_429_EVIDENCE_PATH:-$HOME/.config/opencode/quota-429-evidence.json}
       ev_run=${GITHUB_RUN_ID:-}
@@ -956,7 +984,10 @@ handle_quota() {
             | .key ] | unique | .[]
         ' "$ev_path" 2>/dev/null || true)
       fi
-      ev_count=$(printf '%s\n' "$ev_matches" | grep -c . || true)
+      ev_count=0
+      while IFS= read -r _ev_line; do
+        [ -n "$_ev_line" ] && ev_count=$((ev_count + 1))
+      done <<< "$ev_matches"
       if [ "$ev_count" = "1" ]; then
         sid="$ev_matches"
       else
@@ -964,7 +995,7 @@ handle_quota() {
         sid=""
       fi
     fi
-    if printf '%s' "$sid" | grep -Eq '^ses_[A-Za-z0-9_-]+$' \
+    if [[ "$sid" =~ ^ses_[A-Za-z0-9_-]+$ ]] \
        && [ -n "${SCRIPT_DIR:-}" ] \
        && [ -f "$SCRIPT_DIR/write-rollover-requests.sh" ]; then
       ROLLOVER_ONLY_SID="$sid" ROLLOVER_429_COUNTER=0 \
@@ -973,14 +1004,15 @@ handle_quota() {
     fi
     return 0
   fi
-  msg_at=$(printf '%s' "$line" | sed -nE 's/.*msg_at=([^ ,)]+).*/\1/p' | head -1)
+  msg_at=""
+  [[ "$line" =~ .*msg_at=([^\ ,\)]+).* ]] && msg_at="${BASH_REMATCH[1]}"
   if [ -z "$msg_at" ] || [ "$msg_at" = "?" ]; then
     # No timestamp means we cannot prove the error belongs to this run. The
     # plugin's bounded quota-restart fallback still ends a genuinely bad round.
     log "quota line has no parseable msg_at; ignoring for stop/blacklist"
     return 0
   fi
-  msg_at_epoch=$(date -u -d "$msg_at" +%s 2>/dev/null || true)
+  msg_at_epoch=$(line_epoch "$msg_at" 2>/dev/null || true)
   if [ -z "$msg_at_epoch" ] || [ "$selected_at" -le 0 ]; then
     log "quota line unverifiable (msg_at=$msg_at epoch=${msg_at_epoch:-?} selected_at=$selected_at); ignoring for stop/blacklist"
     return 0
@@ -992,7 +1024,8 @@ handle_quota() {
 
   # Delayed lines from an upstream other than the one this run selected are
   # not evidence about the current egress.
-  err_up=$(printf '%s' "$line" | sed -nE 's/.*upstream=([^ )]+).*/\1/p' | head -1)
+  err_up=""
+  [[ "$line" =~ .*upstream=([^\ \)]+).* ]] && err_up="${BASH_REMATCH[1]}"
   if [ -n "$err_up" ] && [ "$CUR_UP" != "?" ] && [ "$err_up" != "$CUR_UP" ]; then
     log "stale quota line from upstream=$err_up (current=$CUR_UP); ignoring"
     return 0
@@ -1016,7 +1049,9 @@ handle_quota() {
   # R2886: the same applies to an **active continuation** turn (rollover seed
   # `阅读（…）对话历史` or CI recovery `CI 在上一回合…`). It is synthetic, but it
   # is the work currently in flight; ignoring it made both bots idle for 10+ min.
-  sid=$(printf '%s' "$line" | sed -nE 's/.*session=(ses_[A-Za-z0-9_-]+).*/\1/p' | head -1)
+  sid=""
+  [[ "$line" =~ .*session=([^\ ,\)]+).* ]] && sid="${BASH_REMATCH[1]}"
+  [[ "$sid" =~ ^ses_[A-Za-z0-9_-]+ ]] && sid="${BASH_REMATCH[0]}" || sid=""
   if [ "$user_initiated" != "true" ] && [ "$continuation" != "true" ] && [ -n "$sid" ] && sid_owner_stopped "$sid"; then
     # R2800: the one exception is a rollover-created successor whose seed prompt
     # is the turn that just 429'd. R2785 would ignore it because the Bot is
@@ -1043,7 +1078,8 @@ handle_quota() {
   # first verified 429 ends the round and the relay starts a fresh run. R2565:
   # the observed Retry-After was ~12.9-23h; honoring it avoids retrying the same
   # exit before its bucket resets.
-  retry_after=$(printf '%s' "$line" | sed -nE 's/.*retry_after_s=([0-9]+).*/\1/p' | head -1)
+  retry_after=""
+  [[ "$line" =~ .*retry_after_s=([0-9]+).* ]] && retry_after="${BASH_REMATCH[1]}"
   ttl=21600
   if [ -n "$retry_after" ] && [ "$retry_after" -gt "$ttl" ] 2>/dev/null; then ttl="$retry_after"; fi
   if [ "$selected_at" -gt 0 ]; then
@@ -1063,8 +1099,7 @@ handle_quota() {
       else
         log "selected egress answered 200 in preflight but quota 429 arrived before any healthy turn after $((now - selected_at))s (upstream=$CUR_UP, selected_egress=${selected_egress:-?}, current_egress=$cur_egress, retry_after=${retry_after:-?}s, msg_at=$msg_at); blacklisting for ${ttl}s; probing current egress before stop"
       fi
-      if [ "$cur_egress" != "?" ] && [ "$cur_egress" != "skipped" ] \
-         && [ -n "$selected_egress" ] && [ "$cur_egress" != "$selected_egress" ]; then
+      if [ "$cur_egress" != "?" ] && [ "$cur_egress" != "skipped" ]          && [ -n "$selected_egress" ] && [ "$cur_egress" != "$selected_egress" ]; then
         log "warning: relay egress rotated after selection (selected=$selected_egress current=$cur_egress); quota was hit on the current exit but the candidate entry stayed the same"
       fi
       if [ "$selected_preflight" = "path" ]; then

@@ -45,7 +45,15 @@
 #   $HOME/.config/opencode/egress-usage.json     (persisted, 0600; 13h success history)
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_src="${BASH_SOURCE[0]}"
+case "$_src" in
+  */*) _src_dir="${_src%/*}"; _src_dir="${_src_dir:-/}" ;;
+  *) _src_dir="." ;;
+esac
+case "$_src_dir" in
+  /*) SCRIPT_DIR="$_src_dir" ;;
+  *) SCRIPT_DIR="$PWD/$_src_dir" ;;
+esac
 RUNNER_TEMP="${RUNNER_TEMP:-/tmp}"
 EGRESS_STATE_DIR="${EGRESS_STATE_DIR:-$RUNNER_TEMP/egress}"
 export EGRESS_STATE_DIR
@@ -83,6 +91,22 @@ PROBE_TIMEOUT=$((PREFLIGHT_TMO + 2))
 START=$(egress_now)
 
 log() { echo "[egress-select] $*"; }
+
+# R4029: read the tiny key=value preflight meta without five sed/head forks.
+# First occurrence wins, matching `sed -n 's/^key=//p' | head -1`.
+read_preflight_meta() { # <meta-file>; sets ra tokens messages pf_mode pf_egress
+  local _line _set_ra=0 _set_tok=0 _set_msg=0 _set_mode=0 _set_eg=0
+  [ -f "$1" ] || return 0
+  while IFS= read -r _line || [ -n "$_line" ]; do
+    case "$_line" in
+      retry_after=*) if [ "$_set_ra" = 0 ]; then ra="${_line#retry_after=}"; _set_ra=1; fi ;;
+      tokens=*)      if [ "$_set_tok" = 0 ]; then tokens="${_line#tokens=}"; _set_tok=1; fi ;;
+      messages=*)    if [ "$_set_msg" = 0 ]; then messages="${_line#messages=}"; _set_msg=1; fi ;;
+      mode=*)        if [ "$_set_mode" = 0 ]; then pf_mode="${_line#mode=}"; _set_mode=1; fi ;;
+      egress=*)      if [ "$_set_eg" = 0 ]; then pf_egress="${_line#egress=}"; _set_eg=1; fi ;;
+    esac
+  done < "$1"
+}
 
 PREFLIGHT_MODE="$(egress_preflight_mode "${EGRESS_PREFLIGHT_MODE:-}")"
 if [ -n "${EGRESS_PREFLIGHT_MODE:-}" ] && ! egress_preflight_mode_valid "${EGRESS_PREFLIGHT_MODE:-}"; then
@@ -230,8 +254,10 @@ done
 if [ ${#KIND[@]} -gt 0 ]; then
   KIND=("${nK[@]}"); TARGET=("${nT[@]}"); SOURCE=("${nS[@]}"); PREUSED=("${nU[@]}")
 fi
-fresh_count=$(printf '%s\n' "${PREUSED[@]}" | grep -c '^0$' || true)
-used_count=$(printf '%s\n' "${PREUSED[@]}" | grep -c '^1$' || true)
+fresh_count=0; used_count=0
+for _u in "${PREUSED[@]}"; do
+  if [ "$_u" = 0 ]; then fresh_count=$((fresh_count + 1)); else used_count=$((used_count + 1)); fi
+done
 log "selection plan: ${#KIND[@]} candidate(s), fresh=$fresh_count recently-used=$used_count reuse-window=${EGRESS_REUSE_WINDOW}s, parallel=$PARALLEL, timeout=${PREFLIGHT_TMO}s, preflight=$PREFLIGHT_MODE"
 # R2619: state the real unit explicitly. The free tier counts messages, so a
 # probe 200 proves only that one message remained *before* the probe. Token
@@ -295,16 +321,17 @@ while [ "$i" -lt "${#KIND[@]}" ] && [ -z "$SELECTED_KIND" ]; do
     pf="$EGRESS_STATE_DIR/preflight.$$.$idx"
     meta="$pf.meta"
     rm -f "$pf" "$meta"
+    if [ "$kind" = "direct" ]; then ptarget=""; else ptarget="$target"; fi
     case "$PROBE_ENGINE" in
       path)
         EGRESS_PREFLIGHT_META="$meta" EGRESS_EXPECTED_IP="${DIRECT_IP:-}" \
         timeout --signal=TERM --kill-after=2s "$PROBE_TIMEOUT" \
-          bash "$SCRIPT_DIR/egress-preflight-path.sh" "$kind" "$([ "$kind" = direct ] && echo "" || echo "$target")" "$PREFLIGHT_TMO" > "$pf" 2>/dev/null &
+          bash "$SCRIPT_DIR/egress-preflight-path.sh" "$kind" "$ptarget" "$PREFLIGHT_TMO" > "$pf" 2>/dev/null &
         ;;
       zengate)
         EGRESS_PREFLIGHT_META="$meta" \
         timeout --signal=TERM --kill-after=2s "$PROBE_TIMEOUT" \
-          bash "$SCRIPT_DIR/egress-preflight-zengate.sh" "$kind" "$([ "$kind" = direct ] && echo "" || echo "$target")" "$PREFLIGHT_TMO" > "$pf" 2>/dev/null &
+          bash "$SCRIPT_DIR/egress-preflight-zengate.sh" "$kind" "$ptarget" "$PREFLIGHT_TMO" > "$pf" 2>/dev/null &
         ;;
       *)
         if [ "$kind" = "direct" ]; then
@@ -340,18 +367,16 @@ while [ "$i" -lt "${#KIND[@]}" ] && [ -z "$SELECTED_KIND" ]; do
       continue
     fi
     if [ -n "${pid:-}" ]; then wait "$pid" 2>/dev/null || true; fi
-    out=$(cat "$pf" 2>/dev/null || true); rm -f "$pf"
+    out=""
+    [ -r "$pf" ] && IFS= read -r out < "$pf" || true
+    rm -f "$pf"
     ra=""
     tokens=""
     messages=""
     pf_mode=""
     pf_egress=""
     if [ -f "$pf.meta" ]; then
-      ra=$(sed -n 's/^retry_after=//p' "$pf.meta" 2>/dev/null | head -1)
-      tokens=$(sed -n 's/^tokens=//p' "$pf.meta" 2>/dev/null | head -1)
-      messages=$(sed -n 's/^messages=//p' "$pf.meta" 2>/dev/null | head -1)
-      pf_mode=$(sed -n 's/^mode=//p' "$pf.meta" 2>/dev/null | head -1)
-      pf_egress=$(sed -n 's/^egress=//p' "$pf.meta" 2>/dev/null | head -1)
+      read_preflight_meta "$pf.meta"
       rm -f "$pf.meta"
     fi
     code=${out%%$'\t'*}
@@ -375,7 +400,8 @@ while [ "$i" -lt "${#KIND[@]}" ] && [ -z "$SELECTED_KIND" ]; do
             egress_bl_add "$key" "" "unstable-egress" 21600 || true
             continue
           fi
-          stable_egress=$(cat "$EGRESS_STATE_DIR/stable-select.$$")
+          stable_egress=""
+          IFS= read -r stable_egress < "$EGRESS_STATE_DIR/stable-select.$$" || true
           rm -f "$EGRESS_STATE_DIR/stable-select.$$"
         fi
         # R3161（D8）：relay/http 的稳定出口等于 runner 直连 IP 时，切过去并没有
@@ -430,14 +456,21 @@ while [ "$i" -lt "${#KIND[@]}" ] && [ -z "$SELECTED_KIND" ]; do
           EGRESS_PROBE_BIG=1 EGRESS_PREFLIGHT_META="$bigmeta" \
             timeout --signal=TERM --kill-after=5s "$BIG_PROBE_TIMEOUT" \
             bash "$SCRIPT_DIR/egress-preflight-zengate.sh" "$kind" "$target" "$BIG_PROBE_TIMEOUT" > "$bigpf" 2>/dev/null || true
-          bigout=$(cat "$bigpf" 2>/dev/null || true); rm -f "$bigpf"
+          bigout=""
+          [ -r "$bigpf" ] && IFS= read -r bigout < "$bigpf" || true
+          rm -f "$bigpf"
           bigcode=${bigout%%$'\t'*}
           bigwhy=${bigout##*$'\t'}
           [ -n "$bigcode" ] || bigcode=000
           [ -n "$bigwhy" ] || bigwhy=transport
           bigtokens=""
           if [ -f "$bigmeta" ]; then
-            bigtokens=$(sed -n 's/^tokens=//p' "$bigmeta" 2>/dev/null | head -1)
+            _bm_line=""; _bm_seen=0
+            while IFS= read -r _bm_line || [ -n "$_bm_line" ]; do
+              case "$_bm_line" in
+                tokens=*) if [ "$_bm_seen" = 0 ]; then bigtokens="${_bm_line#tokens=}"; _bm_seen=1; fi ;;
+              esac
+            done < "$bigmeta"
             rm -f "$bigmeta"
           fi
           if [ "$bigcode" != "200" ] || [ "$bigwhy" != "ok" ]; then
@@ -465,7 +498,9 @@ while [ "$i" -lt "${#KIND[@]}" ] && [ -z "$SELECTED_KIND" ]; do
             fi
             continue
           fi
-          post_egress=$(cat "$postpf" 2>/dev/null || true); rm -f "$postpf"
+          post_egress=""
+          [ -r "$postpf" ] && IFS= read -r post_egress < "$postpf" || true
+          rm -f "$postpf"
           if [ -n "$stable_egress" ] && [ -n "$post_egress" ] && [ "$post_egress" != "$stable_egress" ]; then
             log "relay fallback #${RELAY_FALLBACK_TRIES} big-probe egress changed ($stable_egress -> $post_egress); skipping because the real turn could land on an unverified bucket"
             egress_bl_add "$key" "$post_egress" "big-probe-rotated" 21600 || true
