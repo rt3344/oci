@@ -383,7 +383,9 @@ stop_run() {
   # Kill the long-lived interactive OpenCode process, not zengate's private
   # `opencode serve` backend (which has no --standalone flag).
   kill_host TERM
-  sleep 2
+  # R4048: tests set TERM_GRACE_SECONDS=0 to skip the fixed 2s wait for scripted
+  # hosts; production keeps the default grace before KILL escalation.
+  sleep "${TERM_GRACE_SECONDS:-2}"
   kill_host KILL
   # R3787: a host in uninterruptible IO ignores SIGKILL. Give normal death a
   # moment, then leave proof for run-opencode.sh. Without it the supervisor
@@ -409,7 +411,9 @@ stop_run_no_progress() {
   log "STOP: $why"
   drain_before_stop
   kill_host TERM
-  sleep 2
+  # R4048: tests set TERM_GRACE_SECONDS=0 to skip the fixed 2s wait for scripted
+  # hosts; production keeps the default grace before KILL escalation.
+  sleep "${TERM_GRACE_SECONDS:-2}"
   kill_host KILL
   # R3787: same proof as stop_run; this watchdog runs in a subshell, so the
   # marker is the only way the supervisor learns the KILL did not land.
