@@ -1317,6 +1317,58 @@ hot_switch_why() {
 # so its `at` (ms) is the anchor; a quota start card is sent right here and uses
 # `now`. Format matches mark-previous-round-gap: <60s, XmYYs, XhYYm.
 HS_STARTED_AT=""
+# R4056: optional canonical/L0 + source-lane metadata from hot-switch.request.
+# Absent files/fields keep every legacy card string byte-for-byte unchanged.
+HS_TARGET_LANE=""
+HS_TARGET_PROVIDER=""
+HS_SOURCE_LANE=""
+hot_switch_load_request_meta() {
+  local request="${1:-}" tl="" tp="" sl=""
+  HS_TARGET_LANE=""
+  HS_TARGET_PROVIDER=""
+  HS_SOURCE_LANE=""
+  [ -n "$request" ] && [ -f "$request" ] || return 0
+  IFS=$'\t' read -r tl tp sl < <(
+    jq -r '[(.targetLane // "" | tostring), (.targetProvider // "" | tostring), (.sourceLane // "" | tostring)] | @tsv' "$request" 2>/dev/null
+  ) || true
+  case "$tl" in ''|*[!0-9]*) tl="" ;; 0|[1-9]|[1-9][0-9]) ;; *) tl="" ;; esac
+  case "$sl" in ''|*[!0-9]*) sl="" ;; 0|[1-9]|[1-9][0-9]) ;; *) sl="" ;; esac
+  case "$tp" in *[!A-Za-z0-9._-]*|'') tp="" ;; *) [ "${#tp}" -le 64 ] || tp="" ;; esac
+  HS_TARGET_LANE="$tl"
+  HS_TARGET_PROVIDER="$tp"
+  HS_SOURCE_LANE="$sl"
+  return 0
+}
+
+# R4056: switch reasons that only ever rotate canonical L0 (quota/403 stops
+# carry no request metadata; manual/cooldown/transport requests normally do).
+# Missing metadata must not make a canonical switch card look lane-ambiguous.
+hot_switch_default_canonical_meta() {
+  local reason="${1:-}"
+  case "$reason" in
+    manual|quota|provider-cooldown|provider-transport|provider-auth-403-edge-ip) ;;
+    *) return 0 ;;
+  esac
+  if [ -z "$HS_TARGET_LANE" ] || [ -z "$HS_TARGET_PROVIDER" ]; then
+    HS_TARGET_LANE=0
+    HS_TARGET_PROVIDER=opencode
+  fi
+  return 0
+}
+
+hot_switch_context_suffix() {
+  local ctx=""
+  if [ "$HS_TARGET_LANE" = "0" ] && [ "$HS_TARGET_PROVIDER" = "opencode" ]; then
+    ctx=" · L0/canonical"
+  elif [ -n "$HS_TARGET_LANE" ] && [ -n "$HS_TARGET_PROVIDER" ]; then
+    ctx=" · L${HS_TARGET_LANE}/${HS_TARGET_PROVIDER}"
+  fi
+  if [ -n "$ctx" ] && [ -n "$HS_SOURCE_LANE" ]; then
+    ctx="${ctx} · 来源 lane ${HS_SOURCE_LANE}"
+  fi
+  printf '%s' "$ctx"
+}
+
 hot_switch_elapsed_text() {
   local start="${1:-}" now="${2:-${HS_ELAPSED_NOW:-$(date +%s)}}" elapsed
   case "$start" in ''|*[!0-9]*) return 0 ;; esac
@@ -1398,7 +1450,7 @@ HS_START_MSG=""
 # line. A manual switch is announced by the bridge the moment /proxy next is
 # accepted; a quota switch is announced here, immediately before rotation.
 notify_hot_switch_start() {
-  local old_up="$1" reason="$2"
+  local old_up="$1" reason="$2" ctx
   HS_START_BOT=""
   HS_START_MSG=""
   # R3491: seed the switch start when the caller has no trigger time (quota
@@ -1406,7 +1458,8 @@ notify_hot_switch_start() {
   [ -n "$HS_STARTED_AT" ] || HS_STARTED_AT=$(date +%s)
   # Only a successful send yields a durable (Bot, message_id) pair. A failed
   # send prints warnings that must never be mistaken for an edit target.
-  if hot_switch_card_send "🔄 热切换开始 · $(hot_switch_why "$reason") · ${old_up:-?}"; then
+  ctx=$(hot_switch_context_suffix)
+  if hot_switch_card_send "🔄 热切换开始 · $(hot_switch_why "$reason")${ctx} · ${old_up:-?}"; then
     HS_START_BOT=$(printf '%s\n' "$HS_LAST_OUT" | sed -nE 's/.*via=([A-Za-z0-9_-]+).*/\1/p' | tail -1)
     HS_START_MSG=$(printf '%s\n' "$HS_LAST_OUT" | sed -nE 's/.*message_id=([0-9]+).*/\1/p' | tail -1)
     [ -n "$HS_START_BOT" ] && [ -n "$HS_START_MSG" ] \
@@ -1417,7 +1470,7 @@ notify_hot_switch_start() {
 }
 
 notify_hot_switch_egress() {
-  local old_up="$1" new_up="$2" reason="$3" rc
+  local old_up="$1" new_up="$2" reason="$3" rc ctx
   local kind eip direct line text elapsed
   kind=$(jq -r '.kind // "direct"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)
   eip=$(jq -r '.egress_ip // "?"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)
@@ -1428,8 +1481,9 @@ notify_hot_switch_egress() {
   [ "$kind" != "direct" ] && line="$line · 直连 ${direct}"
   # R3491：把触发到新出口就绪的耗时追加在完成标题末尾。
   elapsed=$(hot_switch_elapsed_suffix)
+  ctx=$(hot_switch_context_suffix)
   text=$(printf '%s\n%s' \
-    "🔄 热切换完成 · $(hot_switch_why "$reason") · ${old_up:-?} → ${new_up:-?}${elapsed}" \
+    "🔄 热切换完成 · $(hot_switch_why "$reason")${ctx} · ${old_up:-?} → ${new_up:-?}${elapsed}" \
     "$line")
   if [ -n "$HS_START_BOT" ] && [ -n "$HS_START_MSG" ]; then
     hot_switch_card_edit "$text" "$HS_START_BOT" "$HS_START_MSG"
@@ -1460,6 +1514,8 @@ notify_hot_switch_egress() {
 # R3488: the decision itself is a pure helper (hot-switch-reason.sh) so the
 # 403 case is dynamically tested instead of being a grep buried in this script.
 hot_switch_reason=$(hot_switch_reason_for "$EGRESS_DIR" "$RUNNER_TEMP")
+hot_switch_load_request_meta "$EGRESS_DIR/hot-switch.request"
+hot_switch_default_canonical_meta "$hot_switch_reason"
 # R2902（运营者：「选择热重载时仍然会出现重启ci」）：预算只限制**连续没有健康
 # 回合**的热切换。旧实现把整轮 CI 的所有切换都累加：即使每次新出口都正常跑了
 # 很久，第 4 次额度 429 仍会回落 CI 重启。这里必须放在 OpenCode 退出之后、

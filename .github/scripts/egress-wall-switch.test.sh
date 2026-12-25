@@ -113,6 +113,12 @@ ck "the stop is worded as a provider.transport wall" \
   "$(printf '%s' "$STOPPED" | grep -q 'provider.transport wall twice' && echo 0 || echo 1)"
 ck "the request reason is provider-transport" \
   "$([ "$(jq -r '.reason // empty' "$EGRESS_STATE_DIR/hot-switch.request" 2>/dev/null)" = "provider-transport" ] && echo 0 || echo 1)"
+ck "R4056: canonical wall request marks L0/canonical + source lane 0" \
+  "$([ "$(jq -r '.targetLane' "$EGRESS_STATE_DIR/hot-switch.request" 2>/dev/null)" = "0" ] \
+     && [ "$(jq -r '.targetProvider' "$EGRESS_STATE_DIR/hot-switch.request" 2>/dev/null)" = "opencode" ] \
+     && [ "$(jq -r '.sourceLane' "$EGRESS_STATE_DIR/hot-switch.request" 2>/dev/null)" = "0" ] && echo 0 || echo 1)"
+ck "R4056: canonical wall request keeps exact metadata field set" \
+  "$([ "$(jq -r 'keys | sort | join(",")' "$EGRESS_STATE_DIR/hot-switch.request" 2>/dev/null)" = "at,reason,sourceLane,targetLane,targetProvider" ] && echo 0 || echo 1)"
 ck "the switch log names the gateway epoch" \
   "$(grep -q 'gateway epoch' "$LOG" && echo 0 || echo 1)"
 
@@ -237,6 +243,8 @@ ck "the lane request names the walled session" \
   "$([ "$(jq -r '.sid // empty' "$LANE_REQ" 2>/dev/null)" = "ses_dlane00000000000000000001" ] && echo 0 || echo 1)"
 ck "a lane wall never writes the canonical request" \
   "$([ ! -e "$EGRESS_STATE_DIR/hot-switch.request" ] && echo 0 || echo 1)"
+ck "R4056: lane request keeps exact seven-field protocol without canonical metadata" \
+  "$([ "$(jq -r 'keys | sort | join(",")' "$LANE_REQ" 2>/dev/null)" = "at,from,lane,mode,provider,sid,v" ] && echo 0 || echo 1)"
 ck "the lane switch log names the per-request gateway read" \
   "$(grep -q 'read per request' "$LOG" && echo 0 || echo 1)"
 

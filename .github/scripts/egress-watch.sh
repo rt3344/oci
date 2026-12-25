@@ -530,7 +530,9 @@ handle_provider_wall() {
         req="$EGRESS_STATE_DIR/hot-switch.request"
         tmp="$req.tmp.$$"
         now_ms=$(date +%s%3N)
-        if ! { printf '{"at":%s,"reason":"provider-transport"}\n' "$now_ms" > "$tmp" 2>/dev/null \
+        # R4056: mark the target as canonical L0 and the wall source lane so the
+        # hot-switch card can say L0/canonical instead of an unqualified upstream.
+        if ! { printf '{"at":%s,"reason":"provider-transport","targetLane":0,"targetProvider":"opencode","sourceLane":0}\n' "$now_ms" > "$tmp" 2>/dev/null \
                && mv -f "$tmp" "$req" 2>/dev/null; }; then
           rm -f "$tmp" 2>/dev/null || true
           log "provider wall switch: failed to write $req"

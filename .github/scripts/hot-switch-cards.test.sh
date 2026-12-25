@@ -186,5 +186,95 @@ ck "R3477: 缺少 tg-notify.sh 时不打断热切换" "$([ "$rc" = 0 ] && [ "$rc
 SCRIPT_DIR="$TD/bin"
 GITHUB_WORKSPACE="$TD/ws"
 
+# R4056: canonical/L0 + source-lane metadata renders on both start and
+# completion cards; absent/malformed metadata keeps legacy strings intact.
+reset_meta() { HS_TARGET_LANE=""; HS_TARGET_PROVIDER=""; HS_SOURCE_LANE=""; }
+META_REQ="$TD/meta-req.json"
+printf '%s' '{"at":1500000,"reason":"provider-transport","targetLane":0,"targetProvider":"opencode","sourceLane":0}' > "$META_REQ"
+hot_switch_load_request_meta "$META_REQ"
+ck "R4056: 读取 canonical/L0 + 来源 lane 元数据" \
+  "$([ "$HS_TARGET_LANE" = 0 ] && [ "$HS_TARGET_PROVIDER" = opencode ] && [ "$HS_SOURCE_LANE" = 0 ] && echo yes)"
+ck "R4056: canonical 上下文后缀含来源 lane" \
+  "$([ "$(hot_switch_context_suffix)" = ' · L0/canonical · 来源 lane 0' ] && echo yes)"
+
+clear_cards
+reset_meta
+HS_TARGET_LANE=0
+HS_TARGET_PROVIDER=opencode
+HS_SOURCE_LANE=1
+notify_hot_switch_start "relay:old:443" quota
+ck "R4056: 开始卡标出 L0/canonical 与来源 lane 1" \
+  "$([ "$(cat "$TD/send/1.txt")" = '🔄 热切换开始 · 配额 429 · L0/canonical · 来源 lane 1 · relay:old:443' ] && echo yes)"
+HS_STARTED_AT=1000
+HS_ELAPSED_NOW=1093
+notify_hot_switch_egress "relay:old:443" "relay:new:443" quota
+ck "R4056: 完成卡同样标出 L0/canonical 与来源 lane 1" \
+  "$([ "$(cat "$TD/edit/1.txt")" = $'🔄 热切换完成 · 配额 429 · L0/canonical · 来源 lane 1 · relay:old:443 → relay:new:443 · 耗时 1m33s\n🌐 出口 1.2.3.4 · 直连 5.6.7.8' ] && echo yes)"
+
+clear_cards
+reset_meta
+HS_TARGET_LANE=0
+HS_TARGET_PROVIDER=opencode
+notify_hot_switch_start "relay:old:443" provider-transport
+ck "R4056: 无来源 lane 时只标 L0/canonical" \
+  "$([ "$(cat "$TD/send/1.txt")" = '🔄 热切换开始 · 传输错误 · L0/canonical · relay:old:443' ] && echo yes)"
+
+reset_meta
+HS_TARGET_LANE=2
+HS_TARGET_PROVIDER=opencode-x2
+ck "R4056: 非 L0 元数据不冒充 canonical" \
+  "$([ "$(hot_switch_context_suffix)" = ' · L2/opencode-x2' ] && echo yes)"
+
+reset_meta
+hot_switch_default_canonical_meta quota
+ck "R4056: quota 缺元数据默认 L0/canonical" \
+  "$([ "$HS_TARGET_LANE" = 0 ] && [ "$HS_TARGET_PROVIDER" = opencode ] && [ -z "$HS_SOURCE_LANE" ] && echo yes)"
+for r in manual provider-cooldown provider-transport provider-auth-403-edge-ip; do
+  reset_meta
+  hot_switch_default_canonical_meta "$r"
+  ck "R4056: $r 缺元数据默认 L0/canonical" \
+    "$([ "$HS_TARGET_LANE" = 0 ] && [ "$HS_TARGET_PROVIDER" = opencode ] && echo yes)"
+done
+reset_meta
+hot_switch_default_canonical_meta future-reason
+ck "R4056: 未知 reason 不臆造 canonical 元数据" \
+  "$([ -z "$HS_TARGET_LANE" ] && [ -z "$HS_TARGET_PROVIDER" ] && echo yes)"
+reset_meta
+HS_TARGET_LANE=2
+HS_TARGET_PROVIDER=opencode-x2
+hot_switch_default_canonical_meta quota
+ck "R4056: 已带元数据不被默认 canonical 覆盖" \
+  "$([ "$HS_TARGET_LANE" = 2 ] && [ "$HS_TARGET_PROVIDER" = opencode-x2 ] && echo yes)"
+
+HS_TARGET_LANE=1
+HS_TARGET_PROVIDER=opencode-x1
+HS_SOURCE_LANE=2
+hot_switch_load_request_meta "$TD/missing-meta.json"
+ck "R4056: 缺失请求文件清空元数据" \
+  "$([ -z "$HS_TARGET_LANE" ] && [ -z "$HS_TARGET_PROVIDER" ] && [ -z "$HS_SOURCE_LANE" ] && echo yes)"
+
+printf '%s' '{"targetLane":"00","targetProvider":"opencode","sourceLane":1}' > "$META_REQ"
+hot_switch_load_request_meta "$META_REQ"
+ck "R4056: 拒绝前导零 lane" \
+  "$([ -z "$HS_TARGET_LANE" ] && [ "$HS_SOURCE_LANE" = 1 ] && echo yes)"
+printf '%s' '{"targetLane":100,"targetProvider":"opencode","sourceLane":1}' > "$META_REQ"
+hot_switch_load_request_meta "$META_REQ"
+ck "R4056: 拒绝越界 lane" \
+  "$([ -z "$HS_TARGET_LANE" ] && [ "$HS_SOURCE_LANE" = 1 ] && echo yes)"
+printf '%s' '{"targetLane":0,"targetProvider":"bad provider","sourceLane":1}' > "$META_REQ"
+hot_switch_load_request_meta "$META_REQ"
+ck "R4056: 拒绝非法 provider 字符" \
+  "$([ "$HS_TARGET_LANE" = 0 ] && [ -z "$HS_TARGET_PROVIDER" ] && echo yes)"
+printf '%s' '{"targetLane":0,"targetProvider":"opencode","sourceLane":-1}' > "$META_REQ"
+hot_switch_load_request_meta "$META_REQ"
+ck "R4056: 拒绝非法 sourceLane" \
+  "$([ "$HS_TARGET_LANE" = 0 ] && [ -z "$HS_SOURCE_LANE" ] && echo yes)"
+LONG_PROV=$(printf 'x%.0s' {1..65})
+printf '{"targetLane":0,"targetProvider":"%s","sourceLane":1}' "$LONG_PROV" > "$META_REQ"
+hot_switch_load_request_meta "$META_REQ"
+ck "R4056: 拒绝超长 provider" \
+  "$([ -z "$HS_TARGET_PROVIDER" ] && [ "$HS_SOURCE_LANE" = 1 ] && echo yes)"
+reset_meta
+
 echo "hot-switch-cards: $((total - fail))/$total PASS"
 [ "$fail" = 0 ]
