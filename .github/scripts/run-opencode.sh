@@ -912,14 +912,19 @@ if printf '%s' "${CI_RESUME_ONCE:-1}" | grep -qiE '^(0|false|no|off)$'; then
   RESUME_ONCE_ENABLED=0
 fi
 resume_front_of() {
-  local st="$1" sid="" mode=""
+  local st="$1" __dest="$2" sid="" mode=""
+  # R4064: write the caller's variable in the current shell (no subshell) so
+  # the Option C startup cache survives; the state loader does one cached jq
+  # read per Bot state file instead of three command substitutions here.
+  printf -v "$__dest" '%s' ""
+  _ro_state_load "$st"
   # R2939: unbound Bot 的 front/pinned 只是历史记录，不进入 RESUME_ONCE_SIDS。
-  mode=$(jq -r '.sessionMode // empty' "$st" 2>/dev/null || true)
+  mode="${_RO_STATE_MODE["$st"]:-}"
   [ "$mode" = "unbound" ] && return 0
-  sid=$(jq -r '.front // empty' "$st" 2>/dev/null || true)
-  case "$sid" in ses_*) printf '%s' "$sid"; return 0 ;; esac
-  sid=$(jq -r '.pinned // empty' "$st" 2>/dev/null || true)
-  case "$sid" in ses_*) printf '%s' "$sid" ;; esac
+  sid="${_RO_STATE_FRONT["$st"]:-}"
+  case "$sid" in ses_*) printf -v "$__dest" '%s' "$sid"; return 0 ;; esac
+  sid="${_RO_STATE_PINNED["$st"]:-}"
+  case "$sid" in ses_*) printf -v "$__dest" '%s' "$sid" ;; esac
 }
 # R2649/R2665: a session with an **actionable** 429 rollover request must NOT
 # also receive an Option C resume prompt. The bridge is about to create a fresh
@@ -928,6 +933,10 @@ resume_front_of() {
 # A request that is merely waiting (loop stopped / session halted / Bot offline)
 # is not actionable: the bridge keeps it, so suppressing Option C would deadlock
 # both mechanisms. rollover-pending.sh implements the same gate as the bridge.
+# R4064: Option C only reads state during process startup; reuse the parsed
+# state snapshot across the owner/resume probes below. Long-lived callers keep
+# the default ROLLOVER_PENDING_CACHE=0 so later state changes stay visible.
+ROLLOVER_PENDING_CACHE=1
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/rollover-pending.sh"
 RESUME_ONCE_LIST=""
 if [ "$RESUME_ONCE_ENABLED" = "1" ] && [ -n "$RESUME_SID" ] && ! rollover_pending_for "$RESUME_SID"; then
@@ -966,7 +975,8 @@ if [ "$RESUME_ONCE_ENABLED" = "1" ]; then
         _state="$HOME/.config/opencode/tg-chats-${_botid}.json"
       fi
       [ -f "$_state" ] || continue
-      _sid=$(resume_front_of "$_state")
+      _sid=""
+      resume_front_of "$_state" _sid
       # R2805: `/loop stop` only stops the auto-loop. Tail recovery exists to
       # finish an interrupted output, so a stopped Bot is still armed; the
       # plugin decides from the actual tail (clean turns stay skipped).
@@ -992,7 +1002,8 @@ if [ "$RESUME_ONCE_ENABLED" = "1" ]; then
       _bid=$(basename "$_state" .json)
       if [ "$_bid" = "tg-chats" ]; then _bid=primary; else _bid=${_bid#tg-chats-}; fi
       bot_is_offline "$_bid" && continue
-      _sid=$(resume_front_of "$_state")
+      _sid=""
+      resume_front_of "$_state" _sid
       if [ -n "$_sid" ] && bot_sid_halted "$_bid" "$_state" "$_sid"; then
         say "option C resume-once skipped for $_sid (halted)"
         continue

@@ -378,52 +378,66 @@ rollover_seed_pending() {
 # stopped Bot instead of ending and relaying the whole CI round.
 # R2800: the resolver is separate so egress-watch can ask other questions about
 # the same unique owner (e.g. "does it have a pending rollover seed?").
-sid_owner_resolve() {
-  local raw="$1" id state front pinned halted cand hit_id="" hit_state="" hit_sid="" hits=0 found="" i rest
-  [ -n "$raw" ] || return 1
+# R4064: resolve into caller variables in the current shell (no command
+# substitution subshell) so ROLLOVER_PENDING_CACHE=1 survives across the owner
+# wrappers below. All locals here are __so_* so dynamic scoping writes the
+# wrapper's id/state/sid locals, not a shadowed local in this helper.
+_sid_owner_resolve_to() {
+  local __so_raw="$1" __so_dest_id="$2" __so_dest_state="$3" __so_dest_sid="$4"
+  local __so_id __so_state __so_front __so_pinned __so_halted __so_cand
+  local __so_hit_id="" __so_hit_state="" __so_hit_sid="" __so_hits=0
+  local __so_found="" __so_i __so_rest
+  [ -n "$__so_raw" ] || return 1
   _ro_have_jq || return 1
   _ro_load_bots
-  for ((i=0; i<${#_RO_BOT_IDS[@]}; i++)); do
-    id="${_RO_BOT_IDS[$i]}"
-    state="${_RO_BOT_FILES[$i]}"
-    [ -n "$id" ] || continue
-    _ro_state_load "$state"
-    front="${_RO_STATE_FRONT["$state"]:-}"
-    pinned="${_RO_STATE_PINNED["$state"]:-}"
-    case "$front" in ses_*) ;; *) front="" ;; esac
-    case "$pinned" in ses_*) ;; *) pinned="" ;; esac
-    halted="${_RO_STATE_HALTED["$state"]:-}"
-    found=""
-    if [ -n "$front" ]; then
-      case "$front" in "$raw"|"$raw"*) found=1; cand="$front" ;; esac
+  for ((__so_i=0; __so_i<${#_RO_BOT_IDS[@]}; __so_i++)); do
+    __so_id="${_RO_BOT_IDS[$__so_i]}"
+    __so_state="${_RO_BOT_FILES[$__so_i]}"
+    [ -n "$__so_id" ] || continue
+    _ro_state_load "$__so_state"
+    __so_front="${_RO_STATE_FRONT["$__so_state"]:-}"
+    __so_pinned="${_RO_STATE_PINNED["$__so_state"]:-}"
+    case "$__so_front" in ses_*) ;; *) __so_front="" ;; esac
+    case "$__so_pinned" in ses_*) ;; *) __so_pinned="" ;; esac
+    __so_halted="${_RO_STATE_HALTED["$__so_state"]:-}"
+    __so_found=""
+    if [ -n "$__so_front" ]; then
+      case "$__so_front" in "$__so_raw"|"$__so_raw"*) __so_found=1; __so_cand="$__so_front" ;; esac
     fi
-    if [ -z "$found" ] && [ -n "$pinned" ]; then
-      case "$pinned" in "$raw"|"$raw"*) found=1; cand="$pinned" ;; esac
+    if [ -z "$__so_found" ] && [ -n "$__so_pinned" ]; then
+      case "$__so_pinned" in "$__so_raw"|"$__so_raw"*) __so_found=1; __so_cand="$__so_pinned" ;; esac
     fi
-    if [ -z "$found" ] && [ -n "$halted" ]; then
-      rest="$halted"
-      while [ -n "$rest" ]; do
-        cand="${rest%%$'\x1f'*}"
-        if [ "$cand" = "$rest" ]; then rest=""; else rest="${rest#*$'\x1f'}"; fi
-        [ -n "$cand" ] || continue
-        case "$cand" in "$raw"|"$raw"*) found=1; break ;; esac
+    if [ -z "$__so_found" ] && [ -n "$__so_halted" ]; then
+      __so_rest="$__so_halted"
+      while [ -n "$__so_rest" ]; do
+        __so_cand="${__so_rest%%$'\x1f'*}"
+        if [ "$__so_cand" = "$__so_rest" ]; then __so_rest=""; else __so_rest="${__so_rest#*$'\x1f'}"; fi
+        [ -n "$__so_cand" ] || continue
+        case "$__so_cand" in "$__so_raw"|"$__so_raw"*) __so_found=1; break ;; esac
       done
     fi
-    [ -n "$found" ] || continue
-    hits=$((hits + 1))
-    [ "$hits" -eq 1 ] || return 1
-    hit_id="$id"
-    hit_state="$state"
-    hit_sid="$cand"
+    [ -n "$__so_found" ] || continue
+    __so_hits=$((__so_hits + 1))
+    [ "$__so_hits" -eq 1 ] || return 1
+    __so_hit_id="$__so_id"
+    __so_hit_state="$__so_state"
+    __so_hit_sid="$__so_cand"
   done
-  [ "$hits" -eq 1 ] || return 1
-  printf '%s\t%s\t%s' "$hit_id" "$hit_state" "$hit_sid"
+  [ "$__so_hits" -eq 1 ] || return 1
+  printf -v "$__so_dest_id" '%s' "$__so_hit_id"
+  printf -v "$__so_dest_state" '%s' "$__so_hit_state"
+  printf -v "$__so_dest_sid" '%s' "$__so_hit_sid"
+}
+
+sid_owner_resolve() {
+  local raw="$1" id="" state="" sid=""
+  _sid_owner_resolve_to "$raw" id state sid || return 1
+  printf '%s\t%s\t%s' "$id" "$state" "$sid"
 }
 
 sid_owner_stopped() {
-  local raw="$1" resolved id state sid
-  resolved=$(sid_owner_resolve "$raw") || return 1
-  IFS=$'\t' read -r id state sid <<< "$resolved"
+  local raw="$1" id="" state="" sid=""
+  _sid_owner_resolve_to "$raw" id state sid || return 1
   _ro_bot_stopped "$id" "$state" "$sid"
 }
 
@@ -432,10 +446,9 @@ sid_owner_stopped() {
 # is still armed — resume-once only injects when the tail is actually
 # interrupted (clean tails stay skipped).
 sid_owner_halted() {
-  local raw="$1" resolved _state sid
-  resolved=$(sid_owner_resolve "$raw") || return 1
-  IFS=$'\t' read -r _ _state sid <<< "$resolved"
-  _ro_bot_halted "$_state" "$sid"
+  local raw="$1" id="" state="" sid=""
+  _sid_owner_resolve_to "$raw" id state sid || return 1
+  _ro_bot_halted "$state" "$sid"
 }
 
 # R2800: a rollover successor whose seed prompt 429'd must end the round even
@@ -445,10 +458,9 @@ sid_owner_halted() {
 # is still ignored: recovery would refuse it, so restarting the round is pure
 # churn. attempts>=1 / stale seeds are already excluded by rollover_seed_pending.
 sid_owner_seed_pending() {
-  local raw="$1" observed="${2:-0}" resolved _state sid
-  resolved=$(sid_owner_resolve "$raw") || return 1
-  IFS=$'\t' read -r _ _state sid <<< "$resolved"
-  _ro_bot_halted "$_state" "$sid" && return 1
+  local raw="$1" observed="${2:-0}" id="" state="" sid=""
+  _sid_owner_resolve_to "$raw" id state sid || return 1
+  _ro_bot_halted "$state" "$sid" && return 1
   rollover_seed_pending "$sid" "$observed"
 }
 

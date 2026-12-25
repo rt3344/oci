@@ -274,6 +274,39 @@ expect 1 "sid_owner_stopped is false for a healthy owner" sid_owner_stopped ses_
 chat ses_A "" '["ses_A"]'
 expect 0 "sid_owner_halted follows the resolved owner" sid_owner_halted ses_A
 
+# --- R4064: startup cache vs fresh reads ----------------------------------
+# Option C sets ROLLOVER_PENDING_CACHE=1 and probes all Bots in one shell, so
+# owner wrappers must reuse the parsed snapshot there; the default 0 must keep
+# rereading state changes for long-lived callers.
+reset; both_bots; chat ses_A "" '[]'
+json loop-ctl.json '{"stopped":true,"bots":{"primary":{"sids":["ses_A"],"stopped":true}}}'
+out=$(
+  HOME="$H"
+  sid_owner_stopped ses_A; r1=$?
+  printf '{"stopped":false,"bots":{"primary":{"sids":["ses_A"],"stopped":false}}}\n' > "$OC/loop-ctl.json"
+  sid_owner_stopped ses_A; r2=$?
+  [ "$r1" -eq 0 ] && printf y || printf n
+  [ "$r2" -eq 0 ] && printf y || printf n
+)
+ck "R4064: 默认 cache=0 同进程改状态后重新读到新值（yn）" \
+  "$([ "$out" = "yn" ] && echo 0 || echo 1)"
+
+reset; both_bots; chat ses_A "" '[]'
+json loop-ctl.json '{"stopped":false,"bots":{"primary":{"sids":["ses_A"],"stopped":false}}}'
+out=$(
+  (
+    HOME="$H" ROLLOVER_PENDING_CACHE=1
+    . "$LIB"
+    sid_owner_stopped ses_A; r1=$?
+    printf '{"stopped":true,"bots":{"primary":{"sids":["ses_A"],"stopped":true}}}\n' > "$OC/loop-ctl.json"
+    sid_owner_stopped ses_A; r2=$?
+    [ "$r1" -eq 0 ] && printf y || printf n
+    [ "$r2" -eq 0 ] && printf y || printf n
+  )
+)
+ck "R4064: cache=1 时 owner 包装复用快照（nn）" \
+  "$([ "$out" = "nn" ] && echo 0 || echo 1)"
+
 # --- rollover seeds (one-shot recovery) -----------------------------------
 SEED="$OC/rollover-seeds"
 seed() { # seed <sid> <at> <attempts> <sid-field>
