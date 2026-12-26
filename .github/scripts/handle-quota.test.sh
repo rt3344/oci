@@ -32,10 +32,12 @@ TD="$(mktemp -d "${TMPDIR:-/tmp}/handle-quota.XXXXXX")"
 trap 'rm -rf "$TD"' EXIT
 
 hq=$(sed -n '/^handle_quota()/,/^}/p' "$WATCH")
+ew=$(sed -n '/^_ew_evidence_load()/,/^}/p' "$WATCH")
 le=$(sed -n '/^line_epoch()/,/^}/p' "$WATCH")
 ck "egress-watch defines handle_quota" "$([ -n "$hq" ] && echo 0 || echo 1)"
+ck "egress-watch defines _ew_evidence_load" "$([ -n "$ew" ] && echo 0 || echo 1)"
 ck "egress-watch defines line_epoch" "$([ -n "$le" ] && echo 0 || echo 1)"
-if [ -z "$hq" ] || [ -z "$le" ]; then
+if [ -z "$hq" ] || [ -z "$ew" ] || [ -z "$le" ]; then
   echo "handle-quota: FAIL (functions missing)"
   exit 1
 fi
@@ -60,6 +62,7 @@ sid_owner_stopped() { case " $STOPPED_SIDS " in *" $1 "*) return 0 ;; esac; retu
 SEED_CALL=""
 SEED_RC=1
 sid_owner_seed_pending() { SEED_CALL="$1|${2:-}"; return "$SEED_RC"; }
+eval "$ew"
 eval "$le"
 eval "$hq"
 
@@ -199,9 +202,10 @@ handle_quota "$(extra_line ses_ExtraA)" || rc=$?
 ck "R3955: consecutive extra-exit 429 lines each feed the writer" \
   "$([ "$rc" -eq 0 ] && [ -z "$BL" ] && [ -z "$REC" ] && [ "$(stub_count)" -eq 2 ] && echo 0 || echo 1)"
 
-# R4067: the log's session field is display-only for the control path. Every
-# shape (space/comma delimited, malformed, truncated, missing) sends the same
-# structured provider filter; no prefix lookup / no evidence read in watcher.
+# R4067/F5: without usable durable evidence, the log's session field is
+# display-only for the extra-exit control path. Every shape (space/comma
+# delimited, malformed, truncated, missing) sends the same structured provider
+# filter; no raw log sid is forwarded as ROLLOVER_ONLY_SID.
 for line_sid in 'ses_Space_9-z' 'ses_A/../evil' 'ses_Trun…' ''; do
   reset_state
   rc=0; handle_quota "$(extra_line "$line_sid" opencode-x9)" || rc=$?
@@ -215,9 +219,9 @@ reset_state
 printf '{"sessions":{"ses_TrunAlpha01":{"run":"run-trunc","provider":"opencode-x9","streak":2,"first429At":1,"last429At":2},"ses_TrunBeta02":{"run":"run-trunc","provider":"opencode-x9","streak":2,"first429At":1,"last429At":2}}}\n' > "$EVID"
 GITHUB_RUN_ID=run-trunc rc=0
 handle_quota "$(extra_line 'ses_Trun…' opencode-x9)" || rc=$?
-ck "R4067: ambiguous evidence is never consulted in watcher (writer owns fail-closed lookup)" \
-  "$([ "$rc" -eq 0 ] && [ "$(stub_count)" -eq 1 ] && grep -qx 'provider=opencode-x9' "$STUB_CALLS" \
-     && grep -qvx 'only=ses_TrunAlpha01' "$STUB_CALLS" && echo 0 || echo 1)"
+ck "R4067/F5: ambiguous evidence fails closed without calling the writer" \
+  "$([ "$rc" -eq 0 ] && [ -z "$BL" ] && [ -z "$REC" ] && [ "$(stub_count)" -eq 0 ] \
+     && grep -q 'durable 429 evidence ambiguous' "$LOG" && echo 0 || echo 1)"
 
 reset_state
 SCRIPT_DIR="$TD/missing-scripts"
