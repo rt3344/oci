@@ -42,6 +42,12 @@ env:
   # R3978/R3989: automatic start windows come from the repository variable;
   # start-window.sh owns the fallback default and fail-closed validation.
   CI_AUTO_START_WINDOW_CST: ${{ vars.CI_AUTO_START_WINDOW_CST }}
+  # R4067: durable loop controller state lives outside $HOME snapshots on the
+  # sessions repo. Watchdog reads the same state before scheduling a run.
+  SESSIONS_REPO: ${{ vars.SESSIONS_REPO || 'Hi0721yep/ocs' }}
+  CI_CONTROL_STATE_REPO: ${{ vars.CI_CONTROL_STATE_REPO }}
+  CI_CONTROL_STATE_BRANCH: ${{ vars.CI_CONTROL_STATE_BRANCH }}
+  CI_CONTROL_STATE_PATH: ${{ vars.CI_CONTROL_STATE_PATH }}
 
 jobs:
   sync:
@@ -103,14 +109,36 @@ jobs:
         run: |
           set -euo pipefail
           repo="${{ github.repository }}"
+          alert_watchdog() {
+            local msg="$1"
+            echo "::warning::watchdog: $msg"
+            if [ -f .github/scripts/tg-notify.sh ]; then
+              printf '⚠️ CI watchdog：%s\n' "$msg" \
+                | timeout 20 bash .github/scripts/tg-notify.sh watchdog >/dev/null 2>&1 || true
+            fi
+          }
           # R2579: surface the branch this scheduled watcher actually sees. The
           # repository default branch was once repointed at an old commit branch,
           # so scheduled workflows executed stale code. The dispatch below is
           # pinned to main regardless of the default branch.
           echo "watchdog ref check: ref=${{ github.ref_name }} default_branch=${{ github.event.repository.default_branch }}"
           # queued / in_progress / pending / waiting are all "a successor exists".
-          live=$(gh run list --repo "$repo" --workflow iterate.yml --limit 20 \
-                   --json status --jq '[.[] | select(.status == "in_progress" or .status == "queued" or .status == "pending" or .status == "waiting" or .status == "requested")] | length')
+          # R4067: transient API/403 errors are retried; a persistent read
+          # failure fails closed (no blind dispatch) and alerts for next tick.
+          live_ok=0
+          live=""
+          for attempt in 1 2 3; do
+            if live=$(gh run list --repo "$repo" --workflow iterate.yml --limit 20 \
+                 --json status --jq '[.[] | select(.status == "in_progress" or .status == "queued" or .status == "pending" or .status == "waiting" or .status == "requested")] | length' 2>/dev/null); then
+              live_ok=1
+              break
+            fi
+            sleep $((attempt * 3))
+          done
+          if [ "$live_ok" != "1" ] || ! printf '%s' "$live" | grep -Eq '^[0-9]+$'; then
+            alert_watchdog "cannot list iterate runs (API 403/transient failure); not dispatching, retrying next tick"
+            exit 1
+          fi
           if [ "${live:-0}" -gt 0 ]; then
             echo "iterate alive: $live run(s) in flight; nothing to do"
             exit 0
@@ -137,7 +165,26 @@ jobs:
             echo "::warning::tg-start-wake.sh missing; /start wake check skipped (fail-closed)"
           fi
           if [ "$wake" != "true" ]; then
-            paused=$(gh variable get CI_LOOP_PAUSED --repo "$repo" 2>/dev/null || echo false)
+            paused_ok=0
+            paused=""
+            pause_err=""
+            for attempt in 1 2 3; do
+              if paused=$(gh variable get CI_LOOP_PAUSED --repo "$repo" 2>"$RUNNER_TEMP/wd_pause.err"); then
+                paused_ok=1
+                break
+              fi
+              pause_err=$(tr '\n' ' ' < "$RUNNER_TEMP/wd_pause.err" 2>/dev/null | cut -c1-160 || true)
+              if printf '%s' "$pause_err" | grep -qiE 'not found|404'; then
+                paused=false
+                paused_ok=1
+                break
+              fi
+              sleep $((attempt * 3))
+            done
+            if [ "$paused_ok" != "1" ]; then
+              alert_watchdog "cannot read CI_LOOP_PAUSED (API 403/transient failure: ${pause_err:-unknown}); fail-closed, retrying next tick"
+              exit 1
+            fi
             if [ "$paused" = "true" ]; then
               echo "CI_LOOP_PAUSED=true; watchdog will not restart the loop"
               exit 0
@@ -145,8 +192,20 @@ jobs:
             # R2512（运营者：取消 CI 时不应该自动启动新一轮 CI）：如果最近一次 run
             # 是被取消的，即使 failure_guard 没来得及置 pause（例如 job 被强杀），
             # watchdog 也把它当作运营者停止信号，不自动重启。手动 dispatch 仍是恢复入口。
-            latest=$(gh run list --repo "$repo" --workflow iterate.yml --limit 1 \
-                       --json conclusion --jq '.[0].conclusion // ""' 2>/dev/null || echo "")
+            latest=""
+            latest_ok=0
+            for attempt in 1 2 3; do
+              if latest=$(gh run list --repo "$repo" --workflow iterate.yml --limit 1 \
+                           --json conclusion --jq '.[0].conclusion // ""' 2>/dev/null); then
+                latest_ok=1
+                break
+              fi
+              sleep $((attempt * 3))
+            done
+            if [ "$latest_ok" != "1" ]; then
+              alert_watchdog "cannot read latest iterate conclusion (API 403/transient failure); fail-closed, retrying next tick"
+              exit 1
+            fi
             if [ "$latest" = "cancelled" ]; then
               gh variable set CI_LOOP_PAUSED --body true --repo "$repo" >/dev/null 2>&1 || true
               echo "::notice::latest iterate run was cancelled; treating it as an operator stop (no restart)"
@@ -157,7 +216,19 @@ jobs:
           fi
           # A disabled workflow cannot be dispatched (R921: 422 disabled workflow).
           # `gh workflow view` has no --json in the runner's gh; list supports it.
-          state=$(gh workflow list --repo "$repo" --json name,state --jq '.[] | select(.name == "iterate") | .state' 2>/dev/null | head -1)
+          state=""
+          state_ok=0
+          for attempt in 1 2 3; do
+            if state=$(gh workflow list --repo "$repo" --json name,state --jq '.[] | select(.name == "iterate") | .state' 2>/dev/null | head -1); then
+              state_ok=1
+              break
+            fi
+            sleep $((attempt * 3))
+          done
+          if [ "$state_ok" != "1" ] || [ -z "$state" ]; then
+            alert_watchdog "cannot read iterate workflow state (API 403/transient failure); fail-closed, retrying next tick"
+            exit 1
+          fi
           [ -n "$state" ] || state=unknown
           if [ "$state" != "active" ]; then
             # Disabling iterate.yml is an operator stop signal. Do not re-enable
@@ -211,10 +282,23 @@ jobs:
             echo "::warning::run-budget.sh missing; skipping dispatch (fail-closed)"
             exit 0
           fi
-          if ! budget_out=$(bash .github/scripts/run-budget.sh check --mode "$budget_mode" --repo "$repo" 2>&1); then
+          budget_ok=0
+          budget_out=""
+          for attempt in 1 2 3; do
+            if budget_out=$(bash .github/scripts/run-budget.sh check --mode "$budget_mode" --repo "$repo" 2>&1); then
+              budget_ok=1
+              break
+            fi
+            if printf '%s' "$budget_out" | grep -qiE '403|rate.?limit|HTTP 5[0-9][0-9]|API'; then
+              sleep $((attempt * 3))
+              continue
+            fi
+            break
+          done
+          if [ "$budget_ok" != "1" ]; then
             printf '%s\n' "$budget_out" | grep -v '^ledger=' || true
-            echo "::warning::run-budget check failed; skipping dispatch (fail-closed)"
-            exit 0
+            alert_watchdog "run-budget check failed after retries (fail-closed; API 403/ledger unavailable); watchdog will retry on a later tick"
+            exit 1
           fi
           printf '%s\n' "$budget_out" | grep -v '^ledger=' || true
           bavail=$(printf '%s\n' "$budget_out" | sed -n 's/^available=//p' | tail -1)
@@ -223,7 +307,42 @@ jobs:
             echo "::notice::run budget has no capacity yet for mode=$budget_mode (next availability epoch=${bnext:-unknown}); watchdog will retry on a later tick"
             exit 0
           fi
-          echo "::notice::no iterate run in flight for >~10min; dispatching a successor (start_source=$dispatch_src)"
+          # R4067: read the durable loop-controller state (same state the
+          # workflow writes). A controller pause blocks automatic dispatch;
+          # /start wake is an explicit user resume and may hand off to the
+          # iterate Resume step. State backend/API 403 fails closed + alerts.
+          if [ ! -f .github/scripts/loop_controller.py ]; then
+            alert_watchdog "loop_controller.py missing (sync may have failed); refusing blind dispatch (fail-closed)"
+            exit 1
+          fi
+          ctrl_out=""
+          ctrl_ok=0
+          for attempt in 1 2 3; do
+            if ctrl_out=$(python3 .github/scripts/loop_controller.py status --watchdog --repair-expired --now "$(date +%s)" 2>&1); then
+              ctrl_ok=1
+              break
+            fi
+            sleep $((attempt * 3))
+          done
+          printf '%s\n' "$ctrl_out" | grep -v '^$' | sed 's/^/controller: /' || true
+          cfield() { printf '%s\n' "$ctrl_out" | sed -n "s/^$1=//p" | tail -1; }
+          ctrl_unavailable=$(cfield state_unavailable)
+          ctrl_allowed=$(cfield dispatch_allowed)
+          ctrl_state=$(cfield state)
+          ctrl_reason=$(cfield reason)
+          if [ "$ctrl_ok" != "1" ] || [ "$ctrl_unavailable" = "true" ]; then
+            alert_watchdog "controller state unavailable (${ctrl_reason:-$(cfield error)}); fail-closed, retry_at=$(cfield retry_after) (auto-retry next tick)"
+            exit 1
+          fi
+          if [ "$ctrl_allowed" != "true" ]; then
+            if [ "$wake" = "true" ] && [ "$ctrl_state" = "paused" ]; then
+              echo "::notice::/start wake is an explicit user resume of a paused controller loop; Resume step will clear controller state"
+            else
+              echo "::notice::controller state=$ctrl_state dispatch_allowed=false reason=${ctrl_reason:-unknown}; watchdog will not dispatch"
+              exit 0
+            fi
+          fi
+          echo "::notice::no iterate run in flight for >~10min; dispatching a successor (start_source=$dispatch_src controller=$ctrl_state)"
           for attempt in 1 2 3; do
             # R2579: pin to main; never follow a hijacked repository default branch.
             if gh workflow run iterate.yml -f resume=true -f "start_source=$dispatch_src" --ref main --repo "$repo"; then
