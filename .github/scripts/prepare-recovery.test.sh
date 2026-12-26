@@ -47,7 +47,26 @@ setup() {
     jq -n '{x:1}' > "$CFG/$f.json"
   done
   jq -n '{"bot":"x"}' > "$CFG/inject-card-1.json"
+  local now_ms
+  now_ms=$(date +%s%3N)
+  jq -n --argjson now "$now_ms" \
+    '{sid:"ses_WAIT",ts:$now,first429At:($now-5000),reason:"429-streak-2",run:"r",
+      waitingSince:($now-4000),waitingRuns:2,waitingNoticeAt:0,waitingLastRun:"old"}' \
+    > "$CFG/rollover-requests/ses_WAIT.json"
+  jq -n --argjson now "$now_ms" \
+    '{sid:"ses_EXPIRED",ts:($now-90000000),first429At:($now-90001000)}' \
+    > "$CFG/rollover-requests/ses_EXPIRED.json"
+  jq -n --argjson now "$now_ms" \
+    '{sid:"ses_HEALTHY",ts:$now,first429At:($now-6000)}' \
+    > "$CFG/rollover-requests/ses_HEALTHY.json"
   jq -n '{"req":1}' > "$CFG/rollover-requests/r1.json"
+  jq -n --argjson now "$now_ms" '{sid:"ses_OTHER",ts:$now}' \
+    > "$CFG/rollover-requests/ses_MISMATCH.json"
+  printf 'stale' > "$CFG/rollover-requests/ses_WAIT.json.claimed-primary-1"
+  jq -n --argjson now "$now_ms" \
+    '{sessions:{ses_WAIT:{run:"r",first429At:($now-5000),last429At:($now-4000),healthyAt:0},
+               ses_HEALTHY:{run:"r",first429At:($now-6000),last429At:($now-5000),healthyAt:($now-1000)}}}' \
+    > "$CFG/quota-429-evidence.json"
   printf '%s' '{"bot":"old"}' > "$CFG/ci-recovery.json"
   printf '%s' '{}' > "$CFG/ci-recovery.json.claimed-1"
   fx_session_db "$STATE/opencode.db" activity
@@ -134,8 +153,19 @@ ck "loop and quota state is removed" \
    "$([ ! -e "$CFG/loop-ctl.json" ] && [ ! -e "$CFG/loop-sessions.json" ] && [ ! -e "$CFG/loop-marker.json" ] \
       && [ ! -e "$CFG/loop-guard.json" ] && [ ! -e "$CFG/halt-release.json" ] \
       && [ ! -e "$CFG/quota-429-evidence.json" ] && [ ! -e "$CFG/quota-429-streaks.json" ] && echo 0 || echo 1)"
-ck "inject cards and rollover requests are removed" \
-   "$([ -z "$(find "$CFG" -maxdepth 1 -name 'inject-card-*.json' -print -quit)" ] && [ ! -d "$CFG/rollover-requests" ] && echo 0 || echo 1)"
+ck "inject cards are removed" \
+   "$([ -z "$(find "$CFG" -maxdepth 1 -name 'inject-card-*.json' -print -quit)" ] && echo 0 || echo 1)"
+ck "valid waiting rollover request survives clean recovery with its waiting state" \
+   "$([ -f "$CFG/rollover-requests/ses_WAIT.json" ] \
+      && jq -e '.sid == "ses_WAIT" and .waitingRuns == 2 and .waitingSince > 0' "$CFG/rollover-requests/ses_WAIT.json" >/dev/null \
+      && echo 0 || echo 1)"
+ck "expired/healthy/malformed/mismatched requests and stale claims are removed" \
+   "$([ ! -e "$CFG/rollover-requests/ses_EXPIRED.json" ] \
+      && [ ! -e "$CFG/rollover-requests/ses_HEALTHY.json" ] \
+      && [ ! -e "$CFG/rollover-requests/r1.json" ] \
+      && [ ! -e "$CFG/rollover-requests/ses_MISMATCH.json" ] \
+      && [ -z "$(find "$CFG/rollover-requests" -maxdepth 1 -name '*.claimed-*' -print -quit)" ] \
+      && echo 0 || echo 1)"
 ck "session DB plus WAL is deleted" \
    "$([ ! -e "$STATE/opencode.db" ] && [ ! -e "$STATE/opencode.db-wal" ] && echo 0 || echo 1)"
 ck "snapshots/shell/tool-output are deleted" \
@@ -151,6 +181,8 @@ ck "a second run keeps exactly one request" \
 ck "a second run keeps the halt union intact" \
    "$([ "$(jget "$CFG/tg-chats.json" '.halted|sort|tojson')" = "$halted_union" ] && echo 0 || echo 1)"
 ck "a second run has no old front left to remember" "$([ "$(jget "$R" .oldSid)" = "" ] && echo 0 || echo 1)"
+ck "a second run still preserves the waiting rollover request" \
+   "$([ -f "$CFG/rollover-requests/ses_WAIT.json" ] && jq -e '.sid == "ses_WAIT" and .waitingRuns == 2' "$CFG/rollover-requests/ses_WAIT.json" >/dev/null && echo 0 || echo 1)"
 
 # ------------------------------------------------------------------ overrides
 setup "$MODEL"

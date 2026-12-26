@@ -71,6 +71,28 @@ redact_sid() {
     printf '%s' "$1"
   fi
 }
+# F3：owner 不可操作且等待到阈值时，发一次汇总提示（best-effort）。
+# 仅在有 Telegram 凭据时调用默认 tg-notify；测试可用 TG_NOTIFY_BIN 指向假脚本。
+notify_waiting_summary() { # <redacted-sid> <waitingSince-ms> <waitingRuns> <waitedMs>
+  local sid="$1" since="$2" runs="$3" waited_ms="$4" bin text dur waited_s h m s
+  waited_s=$((waited_ms / 1000))
+  h=$((waited_s / 3600))
+  m=$(((waited_s % 3600) / 60))
+  s=$((waited_s % 60))
+  if [ "$h" -gt 0 ]; then dur="${h}h${m}m"
+  elif [ "$m" -gt 0 ]; then dur="${m}m${s}s"
+  else dur="${s}s"
+  fi
+  text="⏳ 429 换会话请求暂时等待 owner 恢复（${sid}，已等待 ${dur}，跨 ${runs} 轮；请求已保留，owner 恢复后会自动消费）"
+  bin="${TG_NOTIFY_BIN:-}"
+  if [ -z "$bin" ]; then
+    [ -n "${TG_BOT_TOKEN:-}" ] && [ -n "${TG_PUSH_CHAT:-}" ] || return 0
+    bin="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/tg-notify.sh"
+  fi
+  [ -f "$bin" ] || return 0
+  printf '%s\n' "$text" | TG_NOTIFY_CLASS="${TG_NOTIFY_CLASS:-quota}" bash "$bin" "rollover-waiting" >/dev/null 2>&1 || true
+}
+
 json_escape_var() { # <value> <dest-var>
   local __s="$1" __ch __i __out=""
   __s=${__s//\\/\\\\}
@@ -536,23 +558,31 @@ if [ -d "$SEED_DIR" ] && [ "$CANDIDATE_N" -gt 0 ] \
         if [ "$_known" = "true" ] && [ "$_user" != "true" ]; then
           _seed="$SEED_DIR/$_sid.json"
           if [ -s "$_seed" ]; then
-            _seed_at=0; _seed_attempts=0
+            _seed_at=0; _seed_attempts=0; _seed_first=0
             {
               IFS= read -r _seed_at || true
               IFS= read -r _seed_attempts || true
-            } < <(jq -r '(.at // 0), (.attempts // 0)' "$_seed" 2>/dev/null)
+              IFS= read -r _seed_first || true
+            } < <(jq -r '(.at // 0), (.attempts // 0), (.first429At // 0)' "$_seed" 2>/dev/null)
             case "$_seed_at" in ''|*[!0-9]*) _seed_at=0 ;; esac
             case "$_seed_attempts" in ''|*[!0-9]*) _seed_attempts=0 ;; esac
+            case "$_seed_first" in ''|*[!0-9]*) _seed_first=0 ;; esac
             case "$_first" in ''|*[!0-9]*) _first=0 ;; esac
-            # R2814: only an **unconsumed** seed whose first 429 happened in the
-            # seed's own turn may suppress the switch. first429At is durable and
-            # survives across runs; request time would drift after a pause.
+            case "$_streak" in ''|*[!0-9]*) _streak=0 ;; esac
+            # R2814/F1: only an **unconsumed** seed, whose *first* 429 is in the
+            # seed's own first-turn window and still the first of the sequence
+            # (streak==1), may suppress the switch. The bound first429At (when
+            # present) must match exactly; legacy seeds fall back to the window.
+            # The second consecutive 429 (streak>=2) always proceeds normally.
             if [ "$_seed_at" -gt 0 ] \
                && [ $((_NOW_MS - _seed_at)) -le 86400000 ] \
                && [ "$_seed_attempts" -lt 1 ] \
+               && [ "$_sknown" = "true" ] \
+               && [ "$_streak" -eq 1 ] \
                && [ "$_first" -gt 0 ] \
                && [ "$_first" -ge $((_seed_at - 10000)) ] \
-               && [ $((_first - _seed_at)) -le "$SEED_DOA_WINDOW_MS" ]; then
+               && [ $((_first - _seed_at)) -le "$SEED_DOA_WINDOW_MS" ] \
+               && { [ "$_seed_first" -le 0 ] || [ "$_first" -eq "$_seed_first" ]; }; then
               _skip=1
             fi
           fi
@@ -560,7 +590,7 @@ if [ -d "$SEED_DIR" ] && [ "$CANDIDATE_N" -gt 0 ] \
         ;;
     esac
     if [ "$_skip" = 1 ]; then
-      echo "rollover: skip $(redact_sid "$_sid") (synthetic 429 on rollover successor's first turn; resume-once owns the one-shot retry)" >&2
+      echo "rollover: skip $(redact_sid "$_sid") (synthetic 429 on rollover successor's first turn; reason=seed-first-429 streak=${_streak} first429At=${_first} seedAt=${_seed_at}; resume-once owns the one-shot retry)" >&2
       continue
     fi
     _FILTERED_TSV="${_FILTERED_TSV}${_sid}"$'\t'"${_first}"$'\t'"${_user}"$'\t'"${_known}"$'\t'"${_cont}"$'\t'"${_defer}"$'\t'"${_streak}"$'\t'"${_sknown}"$'\t'"${_req_already}"$'\n'
@@ -862,6 +892,38 @@ _MARK_REQUESTED=0
 if [ -n "$CHOSEN" ]; then
   FILE="$DIR/$CHOSEN.json"
   TMP="$FILE.tmp.$$"
+  # F3：waiting 请求保留时记录 waitingSince / waitingRuns（跨 run 累计在请求文件里），
+  # 并在 waitingRuns>=2 或等待超过 10 分钟时只发一次 owner 汇总提示标记。
+  _WAIT_SINCE="$TS"
+  _WAIT_RUNS=1
+  _WAIT_NOTICE=0
+  _WAIT_SUMMARY=0
+  _WAIT_LAST_RUN="$RUN"
+  if [ "$CHOSEN_ACTIONABLE" != "1" ] && [ -s "$FILE" ] && command -v jq >/dev/null 2>&1; then
+    _prev_since=0; _prev_runs=0; _prev_notice=0; _prev_last_run=""
+    {
+      IFS= read -r _prev_since || true
+      IFS= read -r _prev_runs || true
+      IFS= read -r _prev_notice || true
+      IFS= read -r _prev_last_run || true
+    } < <(jq -r '(.waitingSince // 0), (.waitingRuns // 0), (.waitingNoticeAt // 0), (.waitingLastRun // "")' "$FILE" 2>/dev/null)
+    case "$_prev_since" in ''|*[!0-9]*) _prev_since=0 ;; esac
+    case "$_prev_runs" in ''|*[!0-9]*) _prev_runs=0 ;; esac
+    case "$_prev_notice" in ''|*[!0-9]*) _prev_notice=0 ;; esac
+    [ "$_prev_since" -gt 0 ] && [ "$_prev_since" -le "$TS" ] && _WAIT_SINCE="$_prev_since"
+    # 同一 run 多次重评只计一次 waitingRuns；跨 run 才递增并触发一次性提示。
+    if [ -n "$_prev_last_run" ] && [ "$_prev_last_run" = "$RUN" ] && [ "$_prev_runs" -gt 0 ]; then
+      _WAIT_RUNS="$_prev_runs"
+    else
+      _WAIT_RUNS=$((_prev_runs + 1))
+    fi
+    _WAIT_NOTICE="$_prev_notice"
+  fi
+  if [ "$CHOSEN_ACTIONABLE" != "1" ] && [ "$_WAIT_NOTICE" -eq 0 ] \
+     && { [ "$_WAIT_RUNS" -ge 2 ] || [ "$TS" -ge $((_WAIT_SINCE + 600000)) ]; }; then
+    _WAIT_NOTICE="$TS"
+    _WAIT_SUMMARY=1
+  fi
   if [ "$REQUESTED_ALREADY" = "1" ]; then
     echo "rollover: request already queued for $(redact_sid "$CHOSEN") (reason=$REASON, first429At=$CHOSEN_FIRST, run=$RUN); not rewriting or re-triggering"
     _RESET_CHOSEN=1
@@ -872,8 +934,14 @@ if [ -n "$CHOSEN" ]; then
       json_escape_var "$CHOSEN" _ch_esc
       json_escape_var "$REASON" _reason_esc
       json_escape_var "$RUN" _req_run_esc
-      printf '{"sid":"%s","ts":%s,"first429At":%s,"reason":"%s","run":"%s","userInitiated":%s,"continuation":%s}\n' \
-        "$_ch_esc" "$TS" "$CHOSEN_FIRST" "$_reason_esc" "$_req_run_esc" "$CHOSEN_USER" "$CHOSEN_CONT" > "$TMP"
+      if [ "$CHOSEN_ACTIONABLE" = "1" ]; then
+        printf '{"sid":"%s","ts":%s,"first429At":%s,"reason":"%s","run":"%s","userInitiated":%s,"continuation":%s}\n' \
+          "$_ch_esc" "$TS" "$CHOSEN_FIRST" "$_reason_esc" "$_req_run_esc" "$CHOSEN_USER" "$CHOSEN_CONT" > "$TMP"
+      else
+        printf '{"sid":"%s","ts":%s,"first429At":%s,"reason":"%s","run":"%s","userInitiated":%s,"continuation":%s,"waitingSince":%s,"waitingRuns":%s,"waitingNoticeAt":%s,"waitingLastRun":"%s"}\n' \
+          "$_ch_esc" "$TS" "$CHOSEN_FIRST" "$_reason_esc" "$_req_run_esc" "$CHOSEN_USER" "$CHOSEN_CONT" \
+          "$_WAIT_SINCE" "$_WAIT_RUNS" "$_WAIT_NOTICE" "$_req_run_esc" > "$TMP"
+      fi
     } 2>/dev/null && mv -f "$TMP" "$FILE" 2>/dev/null; then
     if [ "$CHOSEN_ACTIONABLE" = "1" ]; then
       TRIGGERED=1
@@ -890,7 +958,11 @@ if [ -n "$CHOSEN" ]; then
       # it switches when the Bot resumes, but do NOT report it as a completed
       # switch or reset the 429 counter.
       WAITING=1
-      echo "rollover request kept for waiting session: $(redact_sid "$CHOSEN") (reason=$REASON, dir=$DIR)"
+      echo "rollover request kept for waiting session: $(redact_sid "$CHOSEN") (reason=$REASON, dir=$DIR, waitingSince=$_WAIT_SINCE, waitingRuns=$_WAIT_RUNS)"
+      if [ "$_WAIT_SUMMARY" = "1" ]; then
+        echo "rollover: waiting owner summary once for $(redact_sid "$CHOSEN") (waitingSince=$_WAIT_SINCE, waitingRuns=$_WAIT_RUNS, waitedMs=$((TS - _WAIT_SINCE)))"
+        notify_waiting_summary "$(redact_sid "$CHOSEN")" "$_WAIT_SINCE" "$_WAIT_RUNS" "$((TS - _WAIT_SINCE))"
+      fi
     fi
   else
     rm -f "$TMP" 2>/dev/null || true

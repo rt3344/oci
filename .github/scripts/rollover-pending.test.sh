@@ -187,6 +187,32 @@ fresh ses_A
 expect 0 "rollover_pending_for sees the request" rollover_pending_for ses_A
 expect 1 "rollover_pending_for rejects an unrelated sid" rollover_pending_for ses_OTHER
 
+# F3: waiting owner helper drives tail-recovery suppression without changing
+# rollover_request_actionable's meaning for the global loop-pause guard.
+reset; both_bots; chat ses_A "" '[]'; fresh ses_A
+expect 1 "F3: healthy actionable owner is not a waiting owner" rollover_request_waiting_for ses_A
+json loop-ctl.json '{"stopped":true}'
+expect 0 "F3: loop-stopped owner with fresh request is waiting" rollover_request_waiting_for ses_A
+expect 0 "F3: holds resume for loop-stopped waiting owner" rollover_request_holds_resume ses_A
+json rollover-requests/ses_A.json '{"ts":'$NOW_MS',"sid":"ses_A","waitingSince":'$NOW_MS',"waitingRuns":2}'
+expect 0 "F3: waiting counters/fields do not stop the previous helper matching" rollover_request_waiting_for ses_A
+json loop-ctl.json '{"stopped":false}'
+json tg-chats.json '{"front":"ses_A","pinned":"","halted":["ses_A"]}'
+expect 0 "F3: halted owner with fresh request is waiting" rollover_request_waiting_for ses_A
+json halt-release.json '{"ses_A":{"at":1}}'
+expect 1 "F3: halt release returns owner to actionable" rollover_request_waiting_for ses_A
+reset; both_bots; chat ses_A "" '[]'
+json rollover-requests/ses_A.json '{"ts":'$NOW_MS',"sid":"ses_A"}'
+ROLLOVER_ON_429=0 expect 1 "F3: global switch off means request cannot hold recovery" rollover_request_waiting_for ses_A
+json tg-chats.json '{"front":"ses_A","pinned":"","halted":[],"rollover429":false}'
+expect 1 "F3: per-bot switch off means request cannot hold recovery" rollover_request_waiting_for ses_A
+reset; both_bots; chat ses_A "" '[]'
+json rollover-requests/ses_A.json '{"ts":1,"sid":"ses_A"}'
+expect 1 "F3: expired request never holds recovery" rollover_request_waiting_for ses_A
+json rollover-requests/ses_A.json '{"ts":'$NOW_MS',"sid":"ses_A"}'
+json tg-chats.json '{"front":"ses_MOVED","pinned":"","halted":[]}'
+expect 1 "F3: orphan request (front moved) never holds recovery" rollover_request_waiting_for ses_A
+
 # --- active session counting (multi-session rule) -------------------------
 reset; both_bots; chat ses_A "" '[]'; chat6 ses_A "" '[]'
 expect_out 1 "primary and bot6 sharing one session count as one" rollover_active_session_count
@@ -345,6 +371,8 @@ expect 1 "bot_sid_halted is false for a non-halted sid" bot_sid_halted primary "
 # --- wiring locks ---------------------------------------------------------
 ck "run-opencode arms resume-once only when no actionable rollover exists" \
   "$(grep -q 'rollover_pending_for "\$RESUME_SID" } \]' "$RUN" 2>/dev/null || grep -q '! rollover_pending_for "\$RESUME_SID"' "$RUN" && echo 0 || echo 1)"
+ck "F3: run-opencode suppresses tail recovery for a waiting owner request" \
+  "$(grep -q 'rollover_request_waiting_for "\$RESUME_SID"' "$RUN" && grep -q 'rollover_request_waiting_for "\$_sid"' "$RUN" && grep -q 'waiting owner 429 rollover' "$RUN" && echo 0 || echo 1)"
 ck "egress-watch ignores a stopped owner's 429 unless a seed is pending" \
   "$(grep -q 'sid_owner_stopped "\$sid"' "$WATCH" && grep -q 'sid_owner_seed_pending "\$sid"' "$WATCH" && echo 0 || echo 1)"
 ck "the loop-pause guard consults rollover_request_actionable" \

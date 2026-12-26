@@ -124,6 +124,46 @@ for st in "$CFG"/tg-chats.json "$CFG"/tg-chats-*.json; do
   fi
 done
 
+# F3: keep durable waiting rollover requests (valid sid/ts, not expired, no healthy
+# turn after the latest 429). Drop malformed/expired/healthy ones and stale claims.
+REQ_DIR="$CFG/rollover-requests"
+if [ -d "$REQ_DIR" ]; then
+  rm -f "$REQ_DIR"/*.claimed-* "$REQ_DIR"/*.tmp* 2>/dev/null || true
+  if command -v jq >/dev/null 2>&1; then
+    _pr_now=$(date +%s%3N 2>/dev/null || echo 0)
+    case "$_pr_now" in ''|*[!0-9]*) _pr_now=0 ;; esac
+    for _rf in "$REQ_DIR"/*.json; do
+      [ -f "$_rf" ] || continue
+      _rsid=$(jq -r '.sid // ""' "$_rf" 2>/dev/null || true)
+      _rts=$(jq -r '.ts // 0' "$_rf" 2>/dev/null || true)
+      case "$_rts" in ''|*[!0-9]*) _rts=0 ;; esac
+      _base="${_rf##*/}"; _base="${_base%.json}"
+      if ! printf '%s' "$_rsid" | grep -Eq '^ses_[A-Za-z0-9_-]+$' \
+         || [ "$_rsid" != "$_base" ] || [ "$_rts" -le 0 ]; then
+        rm -f "$_rf" 2>/dev/null || true
+        continue
+      fi
+      if [ "$_pr_now" -gt 0 ] && [ $((_pr_now - _rts)) -gt 86400000 ]; then
+        rm -f "$_rf" 2>/dev/null || true
+        continue
+      fi
+      if [ -s "$CFG/quota-429-evidence.json" ]; then
+        _healthy=$(jq -r --arg sid "$_rsid" '
+          (.sessions[$sid] // {}) as $e
+          | if (($e.last429At // 0) > 0) and (($e.healthyAt // 0) >= ($e.last429At // 0)) then "1" else "0" end
+        ' "$CFG/quota-429-evidence.json" 2>/dev/null || echo 0)
+        if [ "$_healthy" = "1" ]; then
+          rm -f "$_rf" 2>/dev/null || true
+          continue
+        fi
+      fi
+    done
+  else
+    rm -rf "$REQ_DIR" 2>/dev/null || true
+  fi
+  rmdir "$REQ_DIR" 2>/dev/null || true
+fi
+
 # A clean recovery must not inherit a stopped loop or a pending quota rollover.
 rm -f "$CFG/loop-ctl.json" \
       "$CFG/loop-sessions.json" "$CFG/loop-sessions-off.json" \
@@ -131,8 +171,6 @@ rm -f "$CFG/loop-ctl.json" \
       "$CFG/halt-release.json" \
       "$CFG/quota-429-evidence.json" "$CFG/quota-429-streaks.json" \
       "$CFG"/inject-card-*.json 2>/dev/null || true
-rm -rf "$CFG/rollover-requests" 2>/dev/null || true
-
 # Clean-room session data: the save steps are disabled in recovery mode, so this
 # only affects this run. Old histories cannot be resumed or auto-continued.
 rm -f "$STATE_HOME/opencode.db" "$STATE_HOME/opencode.db-shm" "$STATE_HOME/opencode.db-wal" 2>/dev/null || true

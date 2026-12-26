@@ -282,6 +282,59 @@ ck "a waiting request does not reset the 429 counter" \
   "$(jq -e '.sessions.ses_A.streak == 1' "$OC/quota-429-streaks.json" >/dev/null && echo 0 || echo 1)"
 ck "waiting owner is visible as wait-owner in the decision log" \
   "$(grep_out 'action=wait-owner reason=owner-not-actionable' && echo 0 || echo 1)"
+ck "F3: waiting request records waitingSince/waitingRuns/waitingLastRun" \
+  "$(jq -e --arg run "$RUNID" '.sid == "ses_A" and .waitingSince == .ts and .waitingRuns == 1 and .waitingLastRun == $run and .waitingNoticeAt == 0' "$DIR/ses_A.json" >/dev/null && echo 0 || echo 1)"
+ck "F3: same-run re-evaluation keeps waitingRuns at 1 and sends no summary" \
+  "$( _w0=$(jq -r '.waitingSince' "$DIR/ses_A.json"); run_w; _ok=0; \
+     jq -e '.waitingRuns == 1 and .waitingSince > 0' "$DIR/ses_A.json" >/dev/null && ! grep_out 'waiting owner summary' && echo 0 || echo 1)"
+notify_log="$tmp/f3-notify.log"
+notify_bin="$tmp/f3-tg-notify.sh"
+cat > "$notify_bin" <<'EOS'
+#!/usr/bin/env bash
+set -u
+body=$(cat)
+printf '%s\t%s\n' "${1:-}" "$body" >> "$FAKE_NOTIFY_LOG"
+EOS
+chmod +x "$notify_bin"
+rm -f "$notify_log"
+_WAIT_RUN2=48240000002
+ev ses_A 1000 1000 2 false false 0 "$_WAIT_RUN2"
+out=$(HOME="$H" GITHUB_RUN_ID="$_WAIT_RUN2" TG_NOTIFY_BIN="$notify_bin" FAKE_NOTIFY_LOG="$notify_log" bash "$W" "429-streak-2" 2>&1); rc=$?
+ck "F3: next waiting run increments waitingRuns and emits one owner summary" \
+  "$([ "$rc" -eq 0 ] && jq -e --arg run "$_WAIT_RUN2" '.waitingRuns == 2 and .waitingLastRun == $run and .waitingNoticeAt > 0 and .waitingSince < .ts' "$DIR/ses_A.json" >/dev/null \
+     && grep_out 'waiting owner summary once' && grep_out 'waitingRuns=2' && echo 0 || echo 1)"
+ck "F3: waiting owner summary notification is actually sent once" \
+  "$([ -f "$notify_log" ] && [ "$(wc -l < "$notify_log")" -eq 1 ] && grep -q 'rollover-waiting' "$notify_log" \
+     && grep -q '请求已保留' "$notify_log" && grep -q '跨 2 轮' "$notify_log" && echo 0 || echo 1)"
+_WAIT_NOTICE=$(jq -r '.waitingNoticeAt' "$DIR/ses_A.json")
+_WAIT_SINCE=$(jq -r '.waitingSince' "$DIR/ses_A.json")
+_WAIT_RUN3=48240000003
+ev ses_A 1000 1000 2 false false 0 "$_WAIT_RUN3"
+out=$(HOME="$H" GITHUB_RUN_ID="$_WAIT_RUN3" TG_NOTIFY_BIN="$notify_bin" FAKE_NOTIFY_LOG="$notify_log" bash "$W" "429-streak-2" 2>&1); rc=$?
+ck "F3: subsequent waiting run keeps one-shot summary and original waitingSince" \
+  "$([ "$rc" -eq 0 ] && jq -e --argjson notice "$_WAIT_NOTICE" --argjson since "$_WAIT_SINCE" '.waitingRuns == 3 and .waitingNoticeAt == $notice and .waitingSince == $since' "$DIR/ses_A.json" >/dev/null \
+     && ! grep_out 'waiting owner summary once' && [ "$(wc -l < "$notify_log")" -eq 1 ] && echo 0 || echo 1)"
+# owner recovers: same request is consumed, actionable trigger clears waiting fields
+rm -f "$OC/loop-ctl.json"
+ev ses_A 1000 1000 2
+run_w
+ck "F3: recovered owner consumes the waiting request on the next evaluation" \
+  "$(grep_out 'rollover_triggered=1' && req_has ses_A '.sid == "ses_A" and (.waitingSince // null) == null and (.waitingRuns // null) == null' && echo 0 || echo 1)"
+
+# F3: waiting over 10 minutes also emits the one-shot summary without waiting
+# for a second run; the waiting counters stay durable and the request is kept.
+mkroot; reg; chat tg-chats.json ses_A ""
+ev ses_A 1000 1000 2
+printf '{"stopped":true}\n' > "$OC/loop-ctl.json"
+mkdir -p "$DIR"
+printf '{"sid":"ses_A","ts":%s,"first429At":1000,"reason":"429-streak-2","run":"old","waitingSince":%s,"waitingRuns":1,"waitingNoticeAt":0,"waitingLastRun":"old"}\n' \
+  "$(( $(date +%s%3N) - 700000 ))" "$(( $(date +%s%3N) - 700000 ))" > "$DIR/ses_A.json"
+rm -f "$notify_log"
+out=$(HOME="$H" GITHUB_RUN_ID="$RUNID" TG_NOTIFY_BIN="$notify_bin" FAKE_NOTIFY_LOG="$notify_log" bash "$W" "429-streak-2" 2>&1)
+ck "F3: waiting >=10min emits summary once while keeping the request" \
+  "$([ "$(reqs)" -eq 1 ] && grep_out 'waiting owner summary once' \
+     && jq -e '.waitingRuns == 2 and .waitingNoticeAt > 0' "$DIR/ses_A.json" >/dev/null \
+     && [ -f "$notify_log" ] && [ "$(wc -l < "$notify_log")" -eq 1 ] && echo 0 || echo 1)"
 
 # R3791: stopped owners on DIFFERENT exits must not use the global candidate
 # count. 2026-12-12 11:29: bot5 alone on lane 1 (stopped) + six canonical
@@ -469,12 +522,50 @@ ck "a deferred leftover older than the TTL is not promoted" \
 # --- seed DOA: never chain a rollover ------------------------------------
 seed() { jq -n --arg sid ses_A --argjson at "$1" --argjson att "${2:-0}" \
   '{sid:$sid, at:$at, attempts:$att}' > "$SEEDS/ses_A.json"; }
+seed_bound() { jq -n --arg sid ses_A --argjson at "$1" --argjson att "${2:-0}" --argjson first "$3" \
+  '{sid:$sid, at:$at, attempts:$att, first429At:$first}' > "$SEEDS/ses_A.json"; }
+
+mkroot; reg; chat tg-chats.json ses_A ""
+ev ses_A $((NOW - 30000)) $((NOW - 30000)) 1 false; seed $((NOW - 60000)) 0
+run_w
+ck "F1: successor first-turn first 429 (streak=1) is suppressed once" \
+  "$(grep_out 'synthetic 429 on rollover successor' && grep_out 'reason=seed-first-429 streak=1' && [ "$(reqs)" -eq 0 ] && echo 0 || echo 1)"
 
 mkroot; reg; chat tg-chats.json ses_A ""
 ev ses_A $((NOW - 30000)) $((NOW - 30000)) 2 false; seed $((NOW - 60000)) 0
 run_w
-ck "a successor's own first-turn 429 does not chain another switch" \
-  "$(grep_out 'synthetic 429 on rollover successor' && [ "$(reqs)" -eq 0 ] && echo 0 || echo 1)"
+ck "F1: second consecutive 429 (streak=2) is never suppressed by seed" \
+  "$([ "$(reqs)" -eq 1 ] && grep_out 'rollover_triggered=1' && echo 0 || echo 1)"
+
+mkroot; reg; chat tg-chats.json ses_A ""; chat tg-chats-bot6.json ses_B ""
+seed $((NOW - 60000)) 0
+jq -n --argjson f "$((NOW - 30000))" --argjson l "$((NOW - 20000))" --arg run "$RUNID" \
+  '{sessions:{ses_A:{run:$run,first429At:$f,last429At:$f},
+             ses_B:{run:$run,first429At:$l,last429At:$l,streak:1}}}' > "$OC/quota-429-evidence.json"
+run_w
+ck "F1: legacy evidence without streak is not suppressed by seed (requires known streak=1)" \
+  "$([ "$(reqs)" -eq 1 ] && req_has ses_A '.sid == "ses_A"' && ! grep_out 'reason=seed-first-429' && echo 0 || echo 1)"
+
+mkroot; reg; chat tg-chats.json ses_A ""
+ev ses_A $((NOW - 30000)) $((NOW - 30000)) 1 false
+seed_bound $((NOW - 60000)) 0 $((NOW - 30000))
+run_w
+ck "F1: bound seed with matching first429At suppresses the first 429" \
+  "$([ "$(reqs)" -eq 0 ] && grep_out 'reason=seed-first-429' && echo 0 || echo 1)"
+
+mkroot; reg; chat tg-chats.json ses_A ""
+ev ses_A $((NOW - 30000)) $((NOW - 30000)) 2 false
+seed_bound $((NOW - 60000)) 0 $((NOW - 55000))
+run_w
+ck "F1: bound seed with a new sequence first429At does not suppress" \
+  "$([ "$(reqs)" -eq 1 ] && echo 0 || echo 1)"
+
+mkroot; reg; chat tg-chats.json ses_A ""; chat tg-chats-bot6.json ses_B ""
+ev ses_A $((NOW - 30000)) $((NOW - 30000)) 1 false; seed $((NOW - 60000)) 0
+ev_keep ses_B $((NOW - 20000)) $((NOW - 20000)) 2 false
+run_w
+ck "F1: seed-skipped candidate does not block another actionable candidate" \
+  "$([ "$(reqs)" -eq 1 ] && [ -f "$DIR/ses_B.json" ] && grep_out 'rollover_triggered=1' && echo 0 || echo 1)"
 
 mkroot; reg; chat tg-chats.json ses_A ""
 ev ses_A $((NOW - 30000)) $((NOW - 30000)) 2 true; seed $((NOW - 60000)) 0

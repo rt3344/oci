@@ -939,7 +939,8 @@ resume_front_of() {
 ROLLOVER_PENDING_CACHE=1
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/rollover-pending.sh"
 RESUME_ONCE_LIST=""
-if [ "$RESUME_ONCE_ENABLED" = "1" ] && [ -n "$RESUME_SID" ] && ! rollover_pending_for "$RESUME_SID"; then
+if [ "$RESUME_ONCE_ENABLED" = "1" ] && [ -n "$RESUME_SID" ] && ! rollover_pending_for "$RESUME_SID" \
+   && ! rollover_request_waiting_for "$RESUME_SID"; then
   # R2805 (operator: "stopping is only the loop; tail recovery is to finish the
   # output"): a stopped Bot still needs its interrupted turn finished, so the
   # explicit --session is armed unless the session is ⏹ halted. The bot loop
@@ -949,6 +950,9 @@ if [ "$RESUME_ONCE_ENABLED" = "1" ] && [ -n "$RESUME_SID" ] && ! rollover_pendin
   else
     RESUME_ONCE_LIST="$RESUME_SID"
   fi
+elif [ "$RESUME_ONCE_ENABLED" = "1" ] && [ -n "$RESUME_SID" ] \
+     && rollover_request_waiting_for "$RESUME_SID"; then
+  say "option C resume-once skipped for $RESUME_SID (waiting owner 429 rollover)"
 fi
 RESUME_ONCE_SIDS=""
 if [ "$RESUME_ONCE_ENABLED" = "1" ]; then
@@ -989,7 +993,11 @@ if [ "$RESUME_ONCE_ENABLED" = "1" ]; then
         say "option C resume-once armed for $_sid (tail recovery; loop stopped)"
       fi
       if [ -n "$_sid" ] && ! rollover_pending_for "$_sid"; then
-        RESUME_ONCE_LIST="${RESUME_ONCE_LIST:+$RESUME_ONCE_LIST,}$_sid"
+        if rollover_request_waiting_for "$_sid"; then
+          say "option C resume-once skipped for $_sid (waiting owner 429 rollover)"
+        else
+          RESUME_ONCE_LIST="${RESUME_ONCE_LIST:+$RESUME_ONCE_LIST,}$_sid"
+        fi
       elif [ -n "$_sid" ]; then
         say "option C resume-once skipped for $_sid (actionable 429 rollover)"
       fi
@@ -1012,7 +1020,11 @@ if [ "$RESUME_ONCE_ENABLED" = "1" ]; then
         say "option C resume-once armed for $_sid (tail recovery; loop stopped)"
       fi
       if [ -n "$_sid" ] && ! rollover_pending_for "$_sid"; then
-        RESUME_ONCE_LIST="${RESUME_ONCE_LIST:+$RESUME_ONCE_LIST,}$_sid"
+        if rollover_request_waiting_for "$_sid"; then
+          say "option C resume-once skipped for $_sid (waiting owner 429 rollover)"
+        else
+          RESUME_ONCE_LIST="${RESUME_ONCE_LIST:+$RESUME_ONCE_LIST,}$_sid"
+        fi
       fi
     done
   fi

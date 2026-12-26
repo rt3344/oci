@@ -924,9 +924,62 @@ case "$selected_kind" in
     ;;
 esac
 
+# F5：durable 429 证据查询（run + session/prefix + this_run 记录）。命中时用证据的
+# provider/lane 决定 extra lane 隔离或 canonical 处置；日志行只作快速路径。
+# 设置全局 EVID_COUNT / EVID_AMBIGUOUS / EVID_SID / EVID_PROVIDER / EVID_LANE /
+# EVID_FIRST / EVID_LAST / EVID_USER / EVID_CONT / EVID_MSGID / EVID_SOURCE。
+_ew_evidence_load() {
+  EVID_COUNT=0; EVID_AMBIGUOUS=0; EVID_SID=""; EVID_PROVIDER=""; EVID_LANE=""
+  EVID_FIRST="0"; EVID_LAST="0"; EVID_USER=""; EVID_CONT=""; EVID_MSGID=""; EVID_SOURCE=""
+  local raw="${1:-}" prefix run ev_path lines n exact
+  [ -n "$raw" ] || return 0
+  run="${GITHUB_RUN_ID:-}"
+  [ -n "$run" ] || return 0
+  ev_path="${QUOTA_429_EVIDENCE_PATH:-$HOME/.config/opencode/quota-429-evidence.json}"
+  [ -f "$ev_path" ] || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  prefix="${raw%…}"; prefix="${prefix%...}"
+  case "$prefix" in ses_*) ;; *) return 0 ;; esac
+  # 使用非空白分隔符 \x1f，保证空字段不会被 read 折叠；精确命中优先于前缀歧义。
+  # 逐字段空值转成 "-" 哨兵：read 对连续分隔符会吞空字段，读回后再还原。
+  lines=$(jq -r --arg p "$prefix" --arg run "$run" --arg sep $'\x1f' '
+    def sv: ((. // "") | tostring) | if . == "" then "-" else . end;
+    ((.run // "") | tostring) as $top
+    | [ (.sessions // {}) | to_entries[]
+        | select(((.value.last429At // 0) | tonumber) > 0)
+        | select(((.value.run // $top) | tostring) == $run)
+        | select(((.value.this_run // true) | tostring) != "false")
+        | select(.key == $p or (.key | startswith($p)))
+        | { exact: (.key == $p),
+            row: [ (.key | sv),
+              (.value.provider | sv),
+              (.value.lane | sv),
+              (.value.first429At | sv),
+              (.value.last429At | sv),
+              (if (.value | has("userInitiated")) then (if .value.userInitiated == true then "true" else "false" end) else "-" end),
+              (if (.value | has("continuation")) then (if .value.continuation == true then "true" else "false" end) else "-" end),
+              (.value.last429MsgId | sv),
+              (.value.provider_source | sv) ] }
+      ] as $rows
+    | ($rows | map(select(.exact))) as $ex
+    | (if ($ex | length) > 0 then $ex else $rows end)
+    | .[].row | join($sep)
+  ' "$ev_path" 2>/dev/null || true)
+  [ -n "$lines" ] || return 0
+  n=$(printf '%s\n' "$lines" | grep -c . || true)
+  if [ "${n:-0}" -gt 1 ]; then EVID_AMBIGUOUS=1; return 0; fi
+  IFS=$'\x1f' read -r EVID_SID EVID_PROVIDER EVID_LANE EVID_FIRST EVID_LAST EVID_USER EVID_CONT EVID_MSGID EVID_SOURCE <<< "$lines"
+  local _v
+  for _v in EVID_SID EVID_PROVIDER EVID_LANE EVID_FIRST EVID_LAST EVID_USER EVID_CONT EVID_MSGID EVID_SOURCE; do
+    [ "${!_v}" = "-" ] && printf -v "$_v" '%s' ""
+  done
+  EVID_COUNT=1
+}
+
 # handle_quota <line>
 handle_quota() {
   local line="$1" now err_up err_provider err_at msg_at msg_at_epoch retry_after ttl cur_egress sid user_initiated continuation sid_prefix ev_path ev_run ev_matches ev_count _ev_line
+  local has_src=0 has_this_run=0 this_run_false=0 line_sid="" ev_lane="" ev_override=0 evidence_first=1
   user_initiated=""; continuation=""
   now=$(egress_now)
   # R4029: plugin log lines are single-line structured fields; extract them
@@ -939,20 +992,52 @@ handle_quota() {
   # until the operator sends a real message (2026-11-21 10:44→10:56, bot5+bot6).
   [[ "$line" =~ .*continuation=(true|false).* ]] && continuation="${BASH_REMATCH[1]}"
 
-  # R2566 (operator priority: still widespread 429 after a 200 preflight):
-  # only the structured quota line emitted by auto-continue is evidence. Other
-  # plugin lines also contain the error name (`eval ... error=provider.free-limit
-  # -> RECOVER`, tg-bridge error cards), and treating them as quota made three
-  # fresh relays look exhausted at ~63s in R2565. Require the explicit source
-  # marker plus positive this_run=true; unverifiable lines are ignored.
-  [[ "$line" == *'src=auto-continue'* ]] || {
-    log "quota-like line without src=auto-continue; ignoring for stop/blacklist: ${line:0:220}"
+  # R2566/F5: the structured line is the fast path; durable evidence for this
+  # run can also verify a quota-like line that lacks the src marker. Without
+  # either, log only (never stop/blacklist).
+  [[ "$line" == *'src=auto-continue'* ]] && has_src=1
+  [[ "$line" == *'this_run=true'* ]] && has_this_run=1
+  [[ "$line" == *'this_run=false'* ]] && this_run_false=1
+  [[ "$line" =~ (^|[^a-z_])session=([^\ ,\)]+) ]] && line_sid="${BASH_REMATCH[2]}"
+  if [ -z "$line_sid" ]; then
+    [[ "$line" =~ (^|[^a-z_])sid=([^\ ,\)]+) ]] && line_sid="${BASH_REMATCH[2]}"
+  fi
+  sid="$line_sid"
+  # 回滚开关：EGRESS_WATCH_EVIDENCE_FIRST=0 退回纯日志行快路径。
+  case "${EGRESS_WATCH_EVIDENCE_FIRST:-1}" in 0|false|no|off) evidence_first=0 ;; esac
+  if [ "$evidence_first" = "1" ]; then
+    _ew_evidence_load "$line_sid"
+  else
+    _ew_evidence_load ""
+  fi
+  if [ "$EVID_AMBIGUOUS" = "1" ]; then
+    log "durable 429 evidence ambiguous for session prefix $line_sid; ignoring for stop/blacklist/writer"
     return 0
-  }
-  [[ "$line" == *'this_run=true'* ]] || {
+  fi
+  if [ "$this_run_false" = "1" ]; then
     log "stale/unattributed quota line (this_run!=true); ignoring"
     return 0
-  }
+  fi
+  if [ "$EVID_COUNT" = "1" ]; then
+    ev_override=1
+    sid="$EVID_SID"
+    if [ -n "$EVID_PROVIDER" ]; then err_provider="$EVID_PROVIDER"; fi
+    [ -n "$EVID_LANE" ] && ev_lane="$EVID_LANE"
+    if [ -n "$EVID_USER" ]; then user_initiated="$EVID_USER"; fi
+    if [ -n "$EVID_CONT" ]; then continuation="$EVID_CONT"; fi
+  fi
+  if [ "$has_src" != "1" ] || [ "$has_this_run" != "1" ]; then
+    if [ "$ev_override" = "1" ]; then
+      log "quota-like line without src=auto-continue; matched durable evidence (sid=$sid, run=${GITHUB_RUN_ID:-?}, provider=${EVID_PROVIDER:-?}, lane=${EVID_LANE:-?}, source=${EVID_SOURCE:-?}); evaluating"
+    else
+      if [ "$has_src" != "1" ]; then
+        log "quota-like line without src=auto-continue; ignoring for stop/blacklist: ${line:0:220}"
+      else
+        log "stale/unattributed quota line (this_run!=true); ignoring"
+      fi
+      return 0
+    fi
+  fi
   # R3770: a 429 on an extra provider lane (`opencode-xN`) proves only that
   # lane's upstream is exhausted. The canonical 8089 egress (provider
   # `opencode`) may still be healthy; treating this as canonical quota would
@@ -961,10 +1046,19 @@ handle_quota() {
   # R3872: the plugin log line is comma-separated, so `provider_id=opencode-x12,`
   # is the real shape. Excluding the comma keeps the alias-lane guard matching
   # instead of treating the lane 429 as canonical egress evidence.
-  err_provider=""
-  [[ "$line" =~ .*provider_id=([^\ ,\)]+).* ]] && err_provider="${BASH_REMATCH[1]}"
-  if [[ "$err_provider" =~ ^opencode-x[0-9]+$ ]]; then
-    log "quota 429 on extra exit provider=$err_provider; not canonical egress evidence; ignoring for stop/blacklist"
+  err_provider="${err_provider:-}"
+  if [ -z "$err_provider" ]; then
+    [[ "$line" =~ .*provider_id=([^\ ,\)]+).* ]] && err_provider="${BASH_REMATCH[1]}"
+  fi
+  if [ "$EVID_COUNT" = "1" ] && [ -n "$EVID_PROVIDER" ]; then
+    if [ -n "$err_provider" ] && [ "$err_provider" != "$EVID_PROVIDER" ]; then
+      log "quota evidence provider overrides line (line_provider=$err_provider, evidence_provider=$EVID_PROVIDER, provider_source=${EVID_SOURCE:-?}, sid=$sid)"
+    fi
+    err_provider="$EVID_PROVIDER"
+  fi
+  if [[ "$err_provider" =~ ^opencode-x[0-9]+$ ]] \
+     || { [[ "$ev_lane" =~ ^[0-9]+$ ]] && [ "$ev_lane" -gt 0 ]; }; then
+    log "quota 429 on extra exit provider=${err_provider:-?} lane=${ev_lane:-?}; not canonical egress evidence; ignoring for stop/blacklist"
     # R3955 (operator: "额外出口连续 429 按 R2915 在第二次连续 429 时触发换 IP + 换会话"):
     # the lane 429 must still feed the per-session rollover decision. Only this
     # session is evaluated (an earlier first-429 session on another lane must
@@ -983,6 +1077,10 @@ handle_quota() {
   fi
   msg_at=""
   [[ "$line" =~ .*msg_at=([^\ ,\)]+).* ]] && msg_at="${BASH_REMATCH[1]}"
+  if { [ -z "$msg_at" ] || [ "$msg_at" = "?" ]; } \
+     && [ "$EVID_COUNT" = "1" ] && [[ "$EVID_LAST" =~ ^[0-9]+$ ]] && [ "$EVID_LAST" -gt 0 ]; then
+    msg_at=$(jq -rn --argjson ms "$EVID_LAST" '($ms / 1000 | floor) | strftime("%Y-%m-%dT%H:%M:%SZ")' 2>/dev/null || true)
+  fi
   if [ -z "$msg_at" ] || [ "$msg_at" = "?" ]; then
     # No timestamp means we cannot prove the error belongs to this run. The
     # plugin's bounded quota-restart fallback still ends a genuinely bad round.
@@ -1026,8 +1124,8 @@ handle_quota() {
   # R2886: the same applies to an **active continuation** turn (rollover seed
   # `阅读（…）对话历史` or CI recovery `CI 在上一回合…`). It is synthetic, but it
   # is the work currently in flight; ignoring it made both bots idle for 10+ min.
-  sid=""
-  [[ "$line" =~ .*session=([^\ ,\)]+).* ]] && sid="${BASH_REMATCH[1]}"
+  if [ -z "${sid:-}" ]; then sid="$line_sid"; fi
+  sid="${sid%…}"; sid="${sid%...}"
   [[ "$sid" =~ ^ses_[A-Za-z0-9_-]+ ]] && sid="${BASH_REMATCH[0]}" || sid=""
   if [ "$user_initiated" != "true" ] && [ "$continuation" != "true" ] && [ -n "$sid" ] && sid_owner_stopped "$sid"; then
     # R2800: the one exception is a rollover-created successor whose seed prompt

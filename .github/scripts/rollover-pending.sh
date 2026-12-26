@@ -685,3 +685,48 @@ rollover_pending_for() {
   f="$dir/$sid.json"
   rollover_request_actionable "$f"
 }
+
+# F3：owner 暂时不可操作（loop stopped / halted / offline）但请求仍有效，
+# 且其 Bot 的 rollover 开关仍开启时，该 sid 的尾恢复/自动 RECOVER 必须让位给
+# durable waiting 请求，避免每轮继续在旧会话上撞 429。开关关闭（全局或单 Bot）
+# 或请求过期/孤儿时返回 1，保留原有“等待请求不全局挡住尾恢复”的行为。
+rollover_request_waiting_for() {
+  local sid="$1" dir f ts json_sid now i id state
+  [[ "$sid" =~ ^ses_[A-Za-z0-9_-]+$ ]] || return 1
+  dir="${ROLLOVER_REQUEST_DIR:-${HOME:-/root}/.config/opencode/rollover-requests}"
+  f="$dir/$sid.json"
+  [ -s "$f" ] || return 1
+  # 可执行请求由 rollover_pending_for/actionable 处理；本 helper 只识别
+  # “有效但 owner 暂时不可操作”的等待请求。
+  rollover_request_actionable "$f" && return 1
+  _ro_have_jq || return 1
+  case "${ROLLOVER_ON_429:-1}" in 0) return 1 ;; esac
+  {
+    IFS= read -r ts || true
+    IFS= read -r json_sid || true
+  } < <(jq -r '(.ts // 0), (.sid // "")' "$f" 2>/dev/null)
+  case "$ts" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$ts" -gt 0 ] || return 1
+  [ -z "$json_sid" ] || [ "$json_sid" = "$sid" ] || return 1
+  _ro_now_ms now
+  [ $((now - ts)) -le 86400000 ] || return 1
+  _ro_load_bots
+  for ((i=0; i<${#_RO_BOT_IDS[@]}; i++)); do
+    id="${_RO_BOT_IDS[$i]}"
+    state="${_RO_BOT_FILES[$i]}"
+    [ -n "$id" ] || continue
+    _ro_bot_owns "$state" "$sid" || continue
+    _ro_rollover_enabled_for "$state" || continue
+    return 0
+  done
+  return 1
+}
+
+rollover_request_holds_resume() {
+  local sid="$1" dir f
+  [ -n "$sid" ] || return 1
+  dir="${ROLLOVER_REQUEST_DIR:-${HOME:-/root}/.config/opencode/rollover-requests}"
+  f="$dir/$sid.json"
+  rollover_request_actionable "$f" && return 0
+  rollover_request_waiting_for "$sid"
+}
