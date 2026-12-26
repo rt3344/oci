@@ -9,6 +9,9 @@
 # not move: bounded downloads, restore heartbeats, immutable long-lived
 # scripts, and the workflow-level ceiling.
 set -uo pipefail
+# R2755: self-tests must not inherit a clean-recovery launch; CI_RECOVERY=1
+# makes restore_targets skip targets and breaks the snapshot restore fixtures.
+unset CI_RECOVERY
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
@@ -614,6 +617,15 @@ ck "readers ignore manifests without every referenced object" \
 # restored pack is reused there; a serial pre-pass must not return.
 ck "R3259: workflow has no serial save-workspace pre-pass" \
   "$(if grep -Fq 'save-workspace-snapshots.sh' "$HERE/../workflows/iterate.yml"; then echo 0; else echo 1; fi)"
+# R2755: clean recovery must not leak CI_RECOVERY=1 into the self-test steps
+# (restore_targets then skips targets and snapshot tests fail on the recovery run).
+WF="$HERE/../workflows/iterate.yml"
+RECOVERY_ENV="CI_RECOVERY: \${{ github.event.inputs.recovery == 'true' && '1' || '0' }}"
+ck "CI_RECOVERY is scoped to restore/run steps, not workflow-global env" \
+  "$(if ! grep -qE '^  CI_RECOVERY:' "$WF" \
+      && [ "$(grep -cF "$RECOVERY_ENV" "$WF")" -ge 2 ] \
+      && sed -n '/- name: Restore workspace snapshots/,/- name: Prepare loop controller recovery/p' "$WF" | grep -qF "$RECOVERY_ENV" \
+      && sed -n '/- name: Run OpenCode/,/- name: Mark OpenCode end/p' "$WF" | grep -qF "$RECOVERY_ENV"; then echo 1; else echo 0; fi)"
 
 for s in restore-workspace.sh restore-env.sh restore-targets.sh save-workspace-snapshots.sh \
          snapshot-environment.sh restore-env-bootstrap.sh fetch-asset.sh stop-stale-bridges.sh \

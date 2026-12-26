@@ -103,8 +103,6 @@ env:
   # Packing the release env at run end costs ~40s in the snapshot tail but lets
   # restore use the ~75s release path instead.
   SNAPSHOT_ENV_FULL_CAPTURE: always
-  # R2755: clean-room recovery (workflow input or failure_guard auto-dispatch).
-  CI_RECOVERY: ${{ github.event.inputs.recovery == 'true' && '1' || '0' }}
 
 jobs:
   preflight:
@@ -953,6 +951,11 @@ jobs:
           # env over a fresh env-sync branch (that would overwrite recent
           # sessions at boot). Set the repo variable to 1 to force availability.
           ENV_ALLOW_STALE_RELEASE: ${{ vars.ENV_ALLOW_STALE_RELEASE || '0' }}
+          # R2755: clean recovery flag is passed only to production restore/run
+          # steps; keeping it workflow-global leaked CI_RECOVERY=1 into every
+          # self-test and made restore-guard/snapshot tests take the clean-recovery
+          # branch (skip targets -> test failures) during recovery runs.
+          CI_RECOVERY: ${{ github.event.inputs.recovery == 'true' && '1' || '0' }}
         run: bash -e "$GITHUB_WORKSPACE/.github/scripts/restore-workspace.sh"
 
       - name: Prepare loop controller recovery
@@ -1163,6 +1166,8 @@ jobs:
           # R2755: prompt context for prepare-recovery.sh (written before launch).
           CI_RECOVERY_REASON: ${{ inputs.recovery_reason }}
           CI_RECOVERY_RUN: ${{ inputs.recovery_run }}
+          # R2755: scoped here (not workflow-global) so self-tests stay clean.
+          CI_RECOVERY: ${{ github.event.inputs.recovery == 'true' && '1' || '0' }}
         # R3830: `exec` makes the script the step's entry process. The runner
         # sends SIGINT/SIGTERM only to that process; with a plain child shell
         # the signal stopped at the wrapper and the live host kept the step
