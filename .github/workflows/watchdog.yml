@@ -263,24 +263,24 @@ jobs:
                   echo "::notice::outside automatic start window (${wwin:-window unknown}); watchdog will retry later (next=${wnext:-unknown})"
                   exit 0
                 elif [ "$wallow" != "true" ]; then
-                  echo "::warning::start-window check returned no valid decision; skipping automatic dispatch (fail-closed)"
-                  exit 0
+                  alert_watchdog "start-window check returned no valid decision; skipping automatic dispatch (fail-closed)"
+                  exit 1
                 fi
               else
                 printf '%s\n' "$window_out" || true
-                echo "::warning::start-window check failed; skipping automatic dispatch (fail-closed)"
-                exit 0
+                alert_watchdog "start-window check failed (API 403/transient); skipping automatic dispatch (fail-closed)"
+                exit 1
               fi
             else
-              echo "::warning::start-window.sh missing; skipping automatic dispatch (fail-closed)"
-              exit 0
+              alert_watchdog "start-window.sh missing; skipping automatic dispatch (fail-closed)"
+              exit 1
             fi
           else
             echo "::notice::/start wake is an explicit user start; bypassing the automatic start-window gate (budget gate still applies)"
           fi
           if [ ! -f .github/scripts/run-budget.sh ]; then
-            echo "::warning::run-budget.sh missing; skipping dispatch (fail-closed)"
-            exit 0
+            alert_watchdog "run-budget.sh missing; skipping dispatch (fail-closed)"
+            exit 1
           fi
           budget_ok=0
           budget_out=""
@@ -349,8 +349,29 @@ jobs:
               echo "watchdog dispatched iterate on attempt $attempt"
               exit 0
             fi
-            echo "::warning::watchdog dispatch attempt $attempt failed; retrying"
-            sleep 5
+            echo "::warning::watchdog dispatch attempt $attempt failed; checking whether the dispatch was accepted"
+            # R4067: idempotent recovery. A transient CLI error can still mean
+            # the workflow_dispatch request was accepted server-side; never
+            # issue a second dispatch when a successor is already queued or
+            # when the run list cannot be verified (API 403/transient error).
+            live_ok=0
+            successor_live=0
+            if live_after=$(gh run list --repo "$repo" --workflow iterate.yml --limit 20 \
+                 --json status 2>/dev/null); then
+              live_ok=1
+              if printf '%s' "$live_after" | grep -Eq 'in_progress|queued|pending|waiting|requested'; then
+                successor_live=1
+              fi
+            fi
+            if [ "$successor_live" = "1" ]; then
+              echo "watchdog: successor already queued after failed dispatch output; treating dispatch as succeeded"
+              exit 0
+            fi
+            if [ "$live_ok" != "1" ]; then
+              alert_watchdog "dispatch failed and run list unavailable (API 403/transient); refusing blind duplicate dispatch, next tick verifies"
+              exit 1
+            fi
+            sleep $((attempt * 3))
           done
-          echo "::error::watchdog could not dispatch iterate"
+          alert_watchdog "could not dispatch iterate after 3 attempts (API 403/transient); retrying next tick"
           exit 1
