@@ -260,8 +260,10 @@ canonical 出口）和 R4033（累计余额、无容量上限）语义。
   `loop=running`、清计数器，并把活跃 recovery 标为过期、删除当前 HOME 下带
   匹配 `controller_recovery_id` 的已物化请求文件；restore 回来的旧快照请求
   随后由 `prepare` 的 stale 清理移除。
-- `Prepare loop controller recovery`：位于 restore 之后、OpenCode 之前；状态
-  不可用、`prepared!=true` 或已暂停时拒绝启动本轮（fail-closed）。
+- `Prepare loop controller recovery`：位于 restore 之后、OpenCode 之前；调用
+  `loop_controller.py prepare` 后解析其 **stdout 的 `key=value`**（`--out`
+  写的是 JSON，不用于该步骤解析）；状态不可用、`prepared!=true` 或已暂停时
+  拒绝启动本轮（fail-closed）。
 - `failure_guard`：先用 `round_outcome.py` 生成/校验 outcome，再调用
   `loop_controller.py decide`（窗口/预算 prestart hold 时
   `controller_hold=true` 跳过 decide）；只有已提交且

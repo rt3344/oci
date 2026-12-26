@@ -976,10 +976,13 @@ jobs:
             echo "::error::loop_controller.py unavailable; refusing to start the round (fail-closed)"
             exit 1
           fi
+          # loop_controller.py 的 stdout 才是 key=value；--out 写的是 JSON，
+          # 不能交给下面的 pf() 解析。把 stdout 落到 $out 再统一读取。
           python3 "$ctrl" prepare --run-id "${GITHUB_RUN_ID:-unknown}" \
             --home "$HOME" --egress-dir "${EGRESS_STATE_DIR:-$RUNNER_TEMP/egress}" \
-            --now "$(date +%s)" --out "$out"
+            --now "$(date +%s)" > "$out" 2>&1
           rc=$?
+          cat "$out"
           pf() { sed -n "s/^$1=//p" "$out" 2>/dev/null | tail -1; }
           {
             echo "prepared=$(pf prepared)"

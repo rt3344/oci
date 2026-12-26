@@ -434,5 +434,15 @@ if [ -f "$WD" ]; then
         && grep -qF 'dispatch failed and run list unavailable' "$WD" && echo 0 || echo 1)"
 fi
 
+# R4067 回归：prepare 步骤必须解析控制器 stdout 的 key=value，而不是把
+# --out 的 JSON 当 key=value 用 sed 解析（曾导致每轮在 prepare 恒 fail-closed）。
+prep=$(sed -n '/- name: Prepare loop controller recovery/,/- name: Select egress proxy/p' "$WF")
+ck "prepare step reads stdout key=value, not JSON --out" \
+  "$( printf '%s' "$prep" | grep -qF '> "$out" 2>&1' \
+      && printf '%s' "$prep" | grep -qF 'cat "$out"' \
+      && ! printf '%s' "$prep" | grep -qF -- '--out "$out"' \
+      && printf '%s' "$prep" | grep -qF 'pf() { sed -n "s/^$1=//p" "$out"' \
+      && echo 0 || echo 1)"
+
 if [ "$fail" -ne 0 ]; then echo "loop-controller: FAIL"; exit 1; fi
 echo "loop-controller: PASS"
