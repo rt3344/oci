@@ -146,12 +146,8 @@ The bridge's own `opencode/config/scripts/env-sync.sh` is run with
 `ENV_SYNC_WHY=run-end`, `ENV_SYNC_WAIT_LOCK=1` and a bounded timeout. Two
 attempts are made. Exit code 75 means the bridge holds the lock; it is retried.
 
-On success, `$RUNNER_TEMP/snapshot-env.durable` is written by `snapshotctl.py`
-as a diagnostic/compatibility marker. Since R4067 the rollover relay does not
-wait for this marker: durable recovery intents live in loop-controller state
-and are materialized by the next run's `prepare` step after restore; the
-env-sync branch push remains a best-effort legacy request/evidence carrier.
-On failure, the run continues: it carries a fresh
+On success, `$RUNNER_TEMP/snapshot-env.durable` is written. The rollover relay
+waits for this marker. On failure, the run continues: it carries a fresh
 previous env when possible and refreshes `env_db` from `$HOME`, so the release
 fallback still has the current session database.
 
@@ -574,20 +570,14 @@ carry key 同时认识两种产物。测试覆盖预建索引直装
 （`test_restored_pack_uses_prebuilt_index`）、pack/idx 被篡改、缺失以及
 refresh 重建。预期线上 targets 重建段 38.1s → ~9s。
 
-R3257 在没有 429 rollover 请求时跳过 run-end 的 env-sync push。其原始依据
-是分支 push 当时是把
-`$HOME/.config/opencode/rollover-requests/ses_*.json` 变成跨轮持久状态的
-唯一载体；正常恢复已经从 `always` 轮的 `$HOME` 打包了新的 release
+R3257 在没有 429 rollover 请求时跳过 run-end 的 env-sync push。分支 push
+的唯一不可替代作用是把 `$HOME/.config/opencode/rollover-requests/ses_*.json`
+变成跨轮持久状态；正常恢复已经从 `always` 轮的 `$HOME` 打包了新的 release
 env，R3255 又让 restore 在 120s 窗口内优先 release，所以无请求时再推一次
-2.87GB 分支既慢又和 DB 备份/压缩抢 I/O。**R4067 更新**：可执行恢复意图已由
-loop controller 持久状态（独立分支 `.opencode-ci/loop/state.json`）承载，
-relay 不再等待 env-sync push 或 `snapshot-env.durable`；下一轮 `prepare` 在
-restore 之后物化 legacy 请求。因此下述按请求存在与否决定 push/兜底的逻辑
-现在仅作为 legacy 请求/429 证据的快照兼容载体保留，不再是恢复正确性的前置
-条件。新逻辑只在 24h 内存在请求文件时
+2.87GB 分支既慢又和 DB 备份/压缩抢 I/O。新逻辑只在 24h 内存在请求文件时
 保留 R3238 的并行 push；捕获期间新出现的请求会在写 manifest 前补跑 push。
 若 release publish 失败且 push 被跳过，则把 push 作为最后兜底再跑一次，
-保证请求/证据仍随快照保存。`test_snapshot.test_always_mode_skips_env_sync_without_rollover_request`
+保证请求仍有持久载体。`test_snapshot.test_always_mode_skips_env_sync_without_rollover_request`
 锁定无请求跳过，`test_publish_failure_after_skip_pushes_env_sync` 锁定
 publish 失败兜底；原有的 overlap 测试改为先放一个请求文件，继续锁定有请求
 时的并行路径。
@@ -965,7 +955,7 @@ chosen source. This preserves `/addbots` tokens when a release fallback is used.
 | `SNAPSHOT_STATE_DIR` | `/tmp/opencode/snapshot` | build/download staging |
 | `SNAPSHOT_TAG` / `ENV_TAG` | `env` | primary release tag |
 | `SESSIONS_FALLBACK_TAG` | `env-safe` | insurance release tag |
-| `RUNNER_TEMP` | `/tmp` | runner temp（snapshot 诊断/兼容 marker 与 `rollover-result.json` 目录） |
+| `RUNNER_TEMP` | `/tmp` | durable marker directory |
 | `CI_RECOVERY` | `0` | `1` skips target restore and clears targets |
 
 ### Capture / retention

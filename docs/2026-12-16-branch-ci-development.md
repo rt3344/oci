@@ -1,15 +1,13 @@
 # 分支先跑 CI，绿了再合 main（R3915）
 
-日期：2026-12-16（2026-12-26 更新：移除写死的离线自测数量）
+日期：2026-12-16
 
 ## 问题
 
 R3911 的滚动预算按整轮计费（从 job setup 算到 failure_guard），而
-`iterate.yml` 在每轮 OpenCode 启动前串行重跑离线 self-test（步骤在
-`iterate.yml` 中登记，由 `test-registry.test.sh` 校验登记/超时，分支 CI 的
-`run-self-tests.sh` 自动发现全部 `*.test.sh`；数量不写死，耗时随机器负载变化）。
-开发中的每次改动都直接在 main 上验证，要么消耗本轮/本窗口的 OpenCode 预算，
-要么测试失败留在 main 上等下一轮才发现。
+`iterate.yml` 在每轮 OpenCode 启动前串行重跑 54 个离线 self-test（实测约
+197s）。开发中的每次改动都直接在 main 上验证，要么消耗本轮/本窗口的
+OpenCode 预算，要么测试失败留在 main 上等下一轮才发现。
 
 ## 新规则
 

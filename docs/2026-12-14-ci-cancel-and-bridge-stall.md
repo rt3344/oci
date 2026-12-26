@@ -33,7 +33,7 @@ HOST_SUPERVISE=$(supervise_host "$HOST_WRAPPER_PID" ...)
 
 ### 2. 桥静默：事件循环整体停摆，不是 TG/门控/模型长思考
 
-旧会话 `ses_d8cd…`：
+旧会话 `ses_d8cd29073ffeyY1Nwxh58L8OQn`：
 
 | UTC | 事件 |
 |---|---|
