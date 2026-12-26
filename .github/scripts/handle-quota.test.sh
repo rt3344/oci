@@ -80,6 +80,7 @@ cat > "$STUB_DIR/write-rollover-requests.sh" <<EOF
 {
   printf 'reason=%s\n' "\${1:-}"
   printf 'only=%s\n' "\${ROLLOVER_ONLY_SID-<unset>}"
+  printf 'provider=%s\n' "\${ROLLOVER_ONLY_PROVIDER-<unset>}"
   printf 'counter=%s\n' "\${ROLLOVER_429_COUNTER-<unset>}"
 } >> "$STUB_CALLS"
 printf '%s\n' 'stub-stdout'
@@ -175,13 +176,19 @@ reset_state
 run "$AFTER_ISO" "provider_id=?"; ck "R3770: unknown provider is treated as canonical" "$(took_action; echo $?)"
 
 # ------------------------------------------------- R3955 extra-exit rollover
+# R4067: alias-lane 429s feed the rollover writer with a structured provider
+# filter (provider + current run). The watcher no longer parses session ids
+# from log text or resolves truncated ids; the writer owns that lookup and
+# fails closed on missing/ambiguous evidence (see write-rollover-requests.test.sh).
 reset_state
 rc=0; handle_quota "$(extra_line ses_ExtraA)" || rc=$?
 ck "R3955 control: extra-exit 429 is still ignored for canonical stop/blacklist" \
   "$([ "$rc" -eq 0 ] && [ -z "$BL" ] && [ -z "$REC" ] && echo 0 || echo 1)"
-ck "R3955: extra-exit 429 calls writer once with sid filter and zero counter" \
+ck "R3955/R4067: extra-exit 429 calls writer once with provider filter and zero counter" \
   "$([ "$(stub_count)" -eq 1 ] && grep -qx 'reason=429-extra-exit' "$STUB_CALLS" \
-     && grep -qx 'only=ses_ExtraA' "$STUB_CALLS" && grep -qx 'counter=0' "$STUB_CALLS" && echo 0 || echo 1)"
+     && grep -qx 'provider=opencode-x9' "$STUB_CALLS" \
+     && grep -qx 'only=<unset>' "$STUB_CALLS" \
+     && grep -qx 'counter=0' "$STUB_CALLS" && echo 0 || echo 1)"
 ck "R3955: writer stdout/stderr are redirected to WATCH_LOG" \
   "$(grep -qx 'stub-stdout' "$WATCH_LOG" && grep -qx 'stub-stderr' "$WATCH_LOG" && echo 0 || echo 1)"
 
@@ -192,27 +199,25 @@ handle_quota "$(extra_line ses_ExtraA)" || rc=$?
 ck "R3955: consecutive extra-exit 429 lines each feed the writer" \
   "$([ "$rc" -eq 0 ] && [ -z "$BL" ] && [ -z "$REC" ] && [ "$(stub_count)" -eq 2 ] && echo 0 || echo 1)"
 
-reset_state
-handle_quota "src=auto-continue this_run=true msg_at=$AFTER_ISO provider_id=opencode-x12, session=ses_Space_9-z retry_after_s=60"
-ck "R3955: session id is parsed from comma/space delimited log fields" \
-  "$(grep -qx 'only=ses_Space_9-z' "$STUB_CALLS" && grep -qx 'reason=429-extra-exit' "$STUB_CALLS" && echo 0 || echo 1)"
+# R4067: the log's session field is display-only for the control path. Every
+# shape (space/comma delimited, malformed, truncated, missing) sends the same
+# structured provider filter; no prefix lookup / no evidence read in watcher.
+for line_sid in 'ses_Space_9-z' 'ses_A/../evil' 'ses_Trun…' ''; do
+  reset_state
+  rc=0; handle_quota "$(extra_line "$line_sid" opencode-x9)" || rc=$?
+  ck "R4067: extra-exit log sid '$line_sid' never changes the provider filter" \
+    "$([ "$rc" -eq 0 ] && [ -z "$BL" ] && [ -z "$REC" ] && [ "$(stub_count)" -eq 1 ] \
+       && grep -qx 'provider=opencode-x9' "$STUB_CALLS" && grep -qx 'only=<unset>' "$STUB_CALLS" \
+       && echo 0 || echo 1)"
+done
 
 reset_state
-rc=0; handle_quota "$(extra_line 'ses_A/../evil')" || rc=$?
-ck "R3955: malformed session id never calls the writer" \
-  "$([ "$rc" -eq 0 ] && [ -z "$BL" ] && [ -z "$REC" ] && [ "$(stub_count)" -eq 0 ] && echo 0 || echo 1)"
-ck "R3955: malformed session id still logs the extra-exit ignore" \
-  "$(grep -q 'quota 429 on extra exit provider=opencode-x9; not canonical egress evidence; ignoring for stop/blacklist' "$LOG" && echo 0 || echo 1)"
-
-reset_state
-handle_quota "src=auto-continue this_run=true msg_at=$AFTER_ISO provider_id=opencode-x9, retry_after_s=60"
-ck "R3955: missing session field never calls the writer" \
-  "$([ -z "$BL" ] && [ -z "$REC" ] && [ "$(stub_count)" -eq 0 ] && echo 0 || echo 1)"
-
-reset_state
-handle_quota "$(extra_line not_a_session)"
-ck "R3955: non-session owner value never calls the writer" \
-  "$([ -z "$BL" ] && [ -z "$REC" ] && [ "$(stub_count)" -eq 0 ] && echo 0 || echo 1)"
+printf '{"sessions":{"ses_TrunAlpha01":{"run":"run-trunc","provider":"opencode-x9","streak":2,"first429At":1,"last429At":2},"ses_TrunBeta02":{"run":"run-trunc","provider":"opencode-x9","streak":2,"first429At":1,"last429At":2}}}\n' > "$EVID"
+GITHUB_RUN_ID=run-trunc rc=0
+handle_quota "$(extra_line 'ses_Trun…' opencode-x9)" || rc=$?
+ck "R4067: ambiguous evidence is never consulted in watcher (writer owns fail-closed lookup)" \
+  "$([ "$rc" -eq 0 ] && [ "$(stub_count)" -eq 1 ] && grep -qx 'provider=opencode-x9' "$STUB_CALLS" \
+     && grep -qvx 'only=ses_TrunAlpha01' "$STUB_CALLS" && echo 0 || echo 1)"
 
 reset_state
 SCRIPT_DIR="$TD/missing-scripts"
@@ -230,57 +235,6 @@ reset_state
 handle_quota "$(qline "$AFTER_ISO" "provider_id=opencode, session=ses_AbCdEf")"
 ck "R3955: canonical 429 still acts and never invokes the writer" \
   "$(took_action && [ "$(stub_count)" -eq 0 ] && echo 0 || echo 1)"
-
-# ------------------------------------------- R3967 truncated sid resolution
-# The plugin log redacts session ids to 8 chars + ellipsis (`ses_Trun…`).
-# The extra-exit writer needs the full id from durable evidence, resolved only
-# when prefix + provider + current run identify exactly one session.
-write_evidence() { # sid provider run
-  jq -n --arg sid "$1" --arg prov "$2" --arg run "$3" \
-    '{run:$run,sessions:{($sid):{first429At:1,last429At:2,streak:2,run:$run,provider:$prov}}}' > "$EVID"
-}
-
-reset_state
-write_evidence ses_FullDirect01 opencode-x8 run-other
-handle_quota "$(extra_line ses_FullDirect01 opencode-x9)"
-ck "R3967: a complete valid session id still skips evidence resolution" \
-  "$(grep -qx 'only=ses_FullDirect01' "$STUB_CALLS" && [ "$(stub_count)" -eq 1 ] && echo 0 || echo 1)"
-
-reset_state
-write_evidence ses_TrunAlpha01 opencode-x9 run-trunc
-GITHUB_RUN_ID=run-trunc handle_quota "$(extra_line 'ses_Trun…' opencode-x9)"
-ck "R3967: truncated sid resolves uniquely from evidence (prefix+provider+run)" \
-  "$(grep -qx 'only=ses_TrunAlpha01' "$STUB_CALLS" && grep -qx 'reason=429-extra-exit' "$STUB_CALLS" && echo 0 || echo 1)"
-
-reset_state
-write_evidence ses_TrunAlpha01 opencode-x9 other-run
-handle_quota "$(extra_line 'ses_Trun…' opencode-x9)"
-ck "R3967: without GITHUB_RUN_ID the run filter is relaxed" \
-  "$(grep -qx 'only=ses_TrunAlpha01' "$STUB_CALLS" && echo 0 || echo 1)"
-
-reset_state
-write_evidence ses_TrunAlpha01 opencode-x9 other-run
-GITHUB_RUN_ID=current-run handle_quota "$(extra_line 'ses_Trun…' opencode-x9)"
-ck "R3967: evidence from another run does not resolve the sid" \
-  "$([ "$(stub_count)" -eq 0 ] && grep -q 'evidence match count=0' "$LOG" && echo 0 || echo 1)"
-
-reset_state
-write_evidence ses_TrunAlpha01 opencode-x8 run-trunc
-GITHUB_RUN_ID=run-trunc handle_quota "$(extra_line 'ses_Trun…' opencode-x9)"
-ck "R3967: evidence provider mismatch does not resolve the sid" \
-  "$([ "$(stub_count)" -eq 0 ] && grep -q 'evidence match count=0' "$LOG" && echo 0 || echo 1)"
-
-reset_state
-jq -n --arg a ses_TrunAlpha01 --arg b ses_TrunBeta02 --arg prov opencode-x9 --arg run run-trunc \
-  '{run:$run,sessions:{($a):{first429At:1,last429At:2,streak:2,run:$run,provider:$prov},($b):{first429At:1,last429At:2,streak:2,run:$run,provider:$prov}}}' > "$EVID"
-GITHUB_RUN_ID=run-trunc handle_quota "$(extra_line 'ses_Trun…' opencode-x9)"
-ck "R3967: ambiguous truncated sid fails closed (no writer call)" \
-  "$([ "$(stub_count)" -eq 0 ] && grep -q 'evidence match count=2' "$LOG" && echo 0 || echo 1)"
-
-reset_state
-GITHUB_RUN_ID=run-trunc handle_quota "$(extra_line 'ses_Trun…' opencode-x9)"
-ck "R3967: missing evidence fails closed (no writer call)" \
-  "$([ "$(stub_count)" -eq 0 ] && grep -q 'evidence match count=0' "$LOG" && echo 0 || echo 1)"
 
 reset_state
 handle_quota "src=auto-continue this_run=true upstream=direct"

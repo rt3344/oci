@@ -327,11 +327,13 @@ checks.append(("watchdog auto dispatch checks start-window before budget and dis
                and "start-window.sh" in wd
                and wd.index('if [ "$dispatch_src" = "auto" ]; then') < wd.index('run-budget.sh check --mode "$budget_mode"')
                and wd.index("start-window.sh") < wd.index("gh workflow run iterate.yml")))
-checks.append(("watchdog automatic window block/missing/failure skips dispatch cleanly",
+checks.append(("watchdog automatic window block retries later; missing/failed/malformed helpers alert and fail closed",
                "outside automatic start window (${wwin:-window unknown}); watchdog will retry later" in wd
-               and "start-window.sh missing; skipping automatic dispatch (fail-closed)" in wd
-               and "start-window check failed; skipping automatic dispatch (fail-closed)" in wd
-               and "start-window check returned no valid decision; skipping automatic dispatch (fail-closed)" in wd))
+               and 'alert_watchdog "start-window.sh missing; skipping automatic dispatch (fail-closed)"' in wd
+               and 'alert_watchdog "start-window check failed (API 403/transient); skipping automatic dispatch (fail-closed)"' in wd
+               and 'alert_watchdog "start-window check returned no valid decision; skipping automatic dispatch (fail-closed)"' in wd
+               and wd.count('alert_watchdog "start-window') == 3
+               and "exit 1" in wd))
 checks.append(("watchdog /start wake is user start and bypasses only the window gate",
                'if [ "$wake" = "true" ]; then' in wd
                and wd.index('if [ "$wake" = "true" ]; then') < wd.index('if [ "$dispatch_src" = "auto" ]; then')

@@ -1617,7 +1617,8 @@ if [ "$HOT_SWITCH_EFFECTIVE" = "1" ] && [ -n "$hot_switch_reason" ] \
       printf '0\n' > "$RUNNER_TEMP/round-200-count" 2>/dev/null || true
     fi
     rm -f "$EGRESS_DIR/stop" "$EGRESS_DIR/hot-switch.request" \
-          "$EGRESS_DIR/quota-probe.meta" "$RUNNER_TEMP/round-end.json" 2>/dev/null || true
+          "$EGRESS_DIR/quota-probe.meta" "$RUNNER_TEMP/round-end.json" \
+          "$RUNNER_TEMP/round-outcome.json" "$RUNNER_TEMP/rollover-result.json" 2>/dev/null || true
     export EGRESS_PROXY_PID="$PROXY_PID"
     export EGRESS_GATEWAY_PID="${GATEWAY_PID:-}"
     export EGRESS_HOT_RELOAD_PID="${HOT_RELOAD_PID:-}"
@@ -1924,6 +1925,38 @@ else
   echo "no plugin log"
 fi
 echo "exit_code=$RC" >> "$GITHUB_OUTPUT"
+# R4067: unified schema-v1 Round Outcome. The plugin may have written a
+# structured outcome already; build-legacy validates and merges round-level
+# facts while preserving plugin terminal/session/route identity. Invalid
+# existing outcomes are left untouched so failure_guard fails closed.
+finalize_round_outcome() {
+  local budget_to="${1:-false}" script out wstop=false wreason="" qstop=false rsuccess="" r200="" step_outcome=success
+  script="$SCRIPT_DIR/round_outcome.py"
+  out="${RUNNER_TEMP:-/tmp}/round-outcome.json"
+  [ -f "$script" ] || { echo "::warning::round_outcome.py missing; failure_guard will fail closed"; return 0; }
+  if [ -f "${EGRESS_DIR:-}/stop" ] || [ -f "${RUNNER_TEMP:-}/round-end.json" ]; then wstop=true; fi
+  [ -n "${STOP_REASON:-}" ] && wreason="$STOP_REASON"
+  [ -n "${ROUND_SUCCESS:-}" ] && rsuccess="$ROUND_SUCCESS"
+  if [ -f "${RUNNER_TEMP:-}/round-200-count" ]; then
+    r200=$(tr -cd '0-9' < "${RUNNER_TEMP:-}/round-200-count" 2>/dev/null | head -c 9)
+  fi
+  case "${STOP_REASON:-}" in
+    *quota*|*Quota*|*free-limit*|*FreeUsageLimit*|*free\ usage*) qstop=true ;;
+  esac
+  [ "${RC:-1}" -eq 0 ] || step_outcome=failure
+  if python3 "$script" build-legacy --out "$out" \
+      --artifacts-dir "${RUNNER_TEMP:-/tmp}" --home "${HOME:-/root}" \
+      --run-id "${GITHUB_RUN_ID:-local}" --now "$(date +%s)" \
+      --outcome "$step_outcome" --watcher-stop "$wstop" --watcher-reason "$wreason" \
+      --round-success "$rsuccess" --round-200-count "$r200" --quota-stop "$qstop" \
+      --round-end-extra "${ROUND_END_EXTRA_EXIT:-false}" --budget-timeout "$budget_to" \
+      --recovery "${CI_RECOVERY:-0}" --exit-code "$RC" --source "run-opencode" \
+      > "${RUNNER_TEMP:-/tmp}/round-outcome.build.log" 2>&1; then
+    echo "round_outcome=valid"
+  else
+    echo "::warning::round outcome finalize failed (fail-closed in controller): $(tail -2 "${RUNNER_TEMP:-/tmp}/round-outcome.build.log" 2>/dev/null | tr '\n' ' ')"
+  fi
+}
 # R3566/R3567: separate the internal `timeout` deadline from an EXTERNAL kill.
 # uutils `timeout` 0.10.0 returns 124 in BOTH cases: its own deadline expired,
 # or the child died from the TERM it manages (verified 2026-12-09: killing the
@@ -1952,6 +1985,7 @@ case "$(exit_rc_class "$RC" "${OPENCODE_ELAPSED:-0}" "${RUN_REMAIN:-0}")" in
     # timeout-minutes: 360 hard cap.
     echo "opencode hit the absolute run deadline (budget=$BUDGET, deadline=$RUN_OPENCODE_DEADLINE, ran=${OPENCODE_ELAPSED:-0}s of ${RUN_REMAIN:-0}s); ending this round normally."
     echo "budget_timeout=true" >> "$GITHUB_OUTPUT"
+    finalize_round_outcome true
     exit 0
     ;;
   external)
@@ -1963,10 +1997,12 @@ case "$(exit_rc_class "$RC" "${OPENCODE_ELAPSED:-0}" "${RUN_REMAIN:-0}")" in
     echo "opencode ended before its deadline (rc=$RC, budget=$BUDGET, ran=${OPENCODE_ELAPSED:-0}s of ${RUN_REMAIN:-0}s); ending this round normally."
     echo "budget_timeout=true" >> "$GITHUB_OUTPUT"
     echo "signal_stop=true" >> "$GITHUB_OUTPUT"
+    finalize_round_outcome true
     exit 0
     ;;
 esac
 if [ "$RC" -ne 0 ]; then
   echo "opencode exited with $RC; this run will not relay."
 fi
+finalize_round_outcome false
 exit "$RC"

@@ -140,14 +140,17 @@ def _durable_marker() -> Path:
 
 
 def _rollover_requests_pending(cfg: Config) -> bool:
-    """R3257: only the branch push makes a 429 rollover request durable.
+    """R3257/R4067: treat recent legacy rollover requests as a push heuristic.
 
-    The release env is packed from $HOME on every `always` round, so the
-    run-end branch push is redundant for restore and for the relay unless a
-    request is waiting in $HOME.  Any recent request file counts (not only an
-    "actionable" one): a false positive merely runs the old path, while a
-    false negative could drop the request.  The workflow's relay check uses
-    the same 24h mtime window.
+    R3257 skipped the run-end branch push when no 429 rollover request was in
+    $HOME because the push was then the request's only durable carrier.  Since
+    R4067 actionable recovery intents live in loop-controller state outside
+    snapshots (the next round's prepare materializes them after restore), the
+    relay no longer waits for this push or $RUNNER_TEMP/snapshot-env.durable.
+    Keeping any recent request file as a signal preserves legacy
+    request/evidence snapshot compatibility.  Any recent file counts (not only
+    an "actionable" one): a false positive merely runs the old path, while a
+    false negative could drop legacy evidence.
     """
     override = os.environ.get("ROLLOVER_REQUEST_DIR", "")
     root = (
@@ -524,8 +527,10 @@ def cmd_snapshot(cfg: Config, args) -> int:
     # push outcome, so env-sync does not gate the capture plan.  Run the
     # 20s branch push in a worker and let $HOME capture, records and targets
     # proceed underneath it.  `auto` still waits: carry depends on sync_ok.
-    # R3257: skip the run-end push entirely when no rollover request is
-    # waiting.  The branch push exists to make those requests durable; the
+    # R3257/R4067: skip the run-end push when no legacy rollover request is
+    # present.  The push still captures request/evidence for compatibility,
+    # but since R4067 recovery intents are durable in loop-controller state
+    # and the relay no longer waits for this push or the durable marker; the
     # release env is packed fresh from $HOME and is the restore source.  A
     # request that appears mid-capture is caught after the capture below.
     skip_env_sync = (
@@ -866,9 +871,10 @@ def cmd_snapshot(cfg: Config, args) -> int:
             raise SnapshotError("nothing was captured (no env and no targets)")
         phase("capture", phase_t0)
 
-        # R3257: a rollover request can appear while the capture is running.
-        # The branch push is the request's only durable carrier, so run it now
-        # instead of relying on the relay's synchronous fallback.
+        # R3257/R4067: a legacy rollover request can appear while the capture
+        # is running; run the push now so the branch snapshot still carries
+        # that evidence.  It is no longer a relay durability gate (controller
+        # prepare materializes recovery intents after restore).
         if skip_env_sync and not env_sync_ran and _rollover_requests_pending(cfg):
             warn(
                 "a rollover request appeared during capture; "

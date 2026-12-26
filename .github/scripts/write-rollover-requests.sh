@@ -57,6 +57,8 @@
 #        GITHUB_RUN_ID            current run (evidence freshness)
 #        ROLLOVER_429_COUNTER     post-increment 429 counter (single-session gate)
 #        ROLLOVER_ONLY_SID        extra-exit 429: evaluate only this session
+#        ROLLOVER_ONLY_PROVIDER   extra-exit 429: select the unique session from
+#                                 durable (provider, run) evidence (R4067)
 #        ROLLOVER_ON_429=0        disables writing entirely
 set +eu
 
@@ -92,9 +94,37 @@ json_escape_var() { # <value> <dest-var>
 }
 
 REASON="${1:-429-streak-1}"
+RUN="${GITHUB_RUN_ID:-}"
+# Structured control-plane result (full ids stay in this private runner file;
+# public stdout keeps the existing redacted diagnostic lines).
+ROLLOVER_RESULT_FILE="${ROLLOVER_RESULT_FILE:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/rollover-result.json}"
+write_rollover_result_file() {
+  local chosen="${1:-}" actionable="${2:-false}" waiting="${3:-false}"
+  local candidates="${4:-0}" actionable_n="${5:-0}" triggered="${6:-false}"
+  local mode="${7:-none}" reason="${8:-}" ts tmp
+  case "$candidates" in ''|*[!0-9]*) candidates=0 ;; esac
+  case "$actionable_n" in ''|*[!0-9]*) actionable_n=0 ;; esac
+  ts=$(date +%s)
+  mkdir -p "$(dirname "$ROLLOVER_RESULT_FILE")" 2>/dev/null || true
+  tmp="${ROLLOVER_RESULT_FILE}.tmp.$$"
+  if jq -n \
+      --arg chosen "$chosen" --argjson actionable "$actionable" \
+      --argjson waiting "$waiting" --argjson triggered "$triggered" \
+      --argjson candidates "$candidates" --argjson actionable_n "$actionable_n" \
+      --arg mode "$mode" --arg reason "$reason" --arg run_id "$RUN" --argjson now "$ts" \
+      '{schema_version:1,present:true,run_id:$run_id,chosen_sid:$chosen,chosen_actionable:$actionable,
+        waiting:$waiting,triggered:$triggered,candidates:$candidates,
+        actionable_count:$actionable_n,mode:$mode,reason:$reason,updated_at:$now}' \
+      > "$tmp" 2>/dev/null && mv -f "$tmp" "$ROLLOVER_RESULT_FILE" 2>/dev/null; then
+    :
+  else
+    rm -f "$tmp" 2>/dev/null || true
+  fi
+}
 if [ "${ROLLOVER_ON_429:-1}" = "0" ]; then
   echo "rollover disabled (ROLLOVER_ON_429=0)"
   echo "rollover_triggered=0"
+  write_rollover_result_file "" false false 0 0 false none "rollover-disabled"
   exit 0
 fi
 
@@ -126,10 +156,11 @@ esac
 _RO_PENDING="$_RO_PENDING_DIR/rollover-pending.sh"
 ROLLOVER_PENDING_CACHE=1
 [ -f "$_RO_PENDING" ] && . "$_RO_PENDING" 2>/dev/null || true
-[ -d "$CFG" ] || { echo "rollover: no $CFG; skip"; echo "rollover_triggered=0"; exit 0; }
+[ -d "$CFG" ] || { echo "rollover: no $CFG; skip"; echo "rollover_triggered=0"; write_rollover_result_file "" false false 0 0 false none "no-config"; exit 0; }
 if ! mkdir -p "$DIR" 2>/dev/null; then
   echo "::warning::rollover: cannot create request dir $DIR"
   echo "rollover_triggered=0"
+  write_rollover_result_file "" false false 0 0 false none "request-dir-unavailable"
   exit 0
 fi
 
@@ -140,8 +171,6 @@ if [ -n "$_ep_real" ]; then
 else
   TS=$(date +%s%3N)
 fi
-RUN="${GITHUB_RUN_ID:-}"
-
 # Collect only sessions currently bound to a Bot. Sessions that are not bound
 # have nothing to switch, and sessions that left the registry (already switched)
 # must not keep an old streak alive.
@@ -208,6 +237,7 @@ SIDS="${SIDS%$'\n'}"
 if [ -z "$SIDS" ]; then
   echo "rollover: no bound session in $CFG; skip"
   echo "rollover_triggered=0"
+  write_rollover_result_file "" false false 0 0 false none "no-bound-session"
   exit 0
 fi
 
@@ -253,6 +283,37 @@ if [ "${ROLLOVER_ONLY_SID+x}" = "x" ]; then
     ONLY_VALID=1
   else
     echo "rollover: invalid ROLLOVER_ONLY_SID; selecting no candidate" >&2
+  fi
+elif [ "${ROLLOVER_ONLY_PROVIDER+x}" = "x" ]; then
+  # Structured lane-scoped selection: identify the session from durable 429
+  # evidence by (provider, run), never from a truncated log id or log prose.
+  ONLY_SET=1
+  ONLY_PROVIDER="$ROLLOVER_ONLY_PROVIDER"
+  if [[ "$ONLY_PROVIDER" =~ ^opencode-x[0-9]+$ ]]; then
+    _only_matches=""
+    if [ -s "$EVIDENCE" ]; then
+      _only_matches=$(jq -r --arg p "$ONLY_PROVIDER" --arg run "$RUN" '
+        (.sessions // {}) | if type == "object" then to_entries[] else empty end
+        | select((.value.provider // "") == $p)
+        | select((.value.run // "") == $run)
+        | select(.key | test("^ses_[A-Za-z0-9_-]+$"))
+        | .key
+      ' "$EVIDENCE" 2>/dev/null | sort -u || true)
+    fi
+    _only_count=0
+    while IFS= read -r _only_line; do
+      [ -n "$_only_line" ] || continue
+      _only_count=$((_only_count + 1))
+      ONLY_SID="$_only_line"
+    done <<< "$_only_matches"
+    if [ "$_only_count" = "1" ] && [[ "$ONLY_SID" =~ ^ses_[A-Za-z0-9_-]+$ ]]; then
+      ONLY_VALID=1
+    else
+      echo "rollover: ROLLOVER_ONLY_PROVIDER=$ONLY_PROVIDER has ${_only_count:-0} matching structured evidence session(s); selecting no candidate" >&2
+      ONLY_SID=""
+    fi
+  else
+    echo "rollover: invalid ROLLOVER_ONLY_PROVIDER; selecting no candidate" >&2
   fi
 fi
 
@@ -883,8 +944,31 @@ else
 fi
 
 if [ "$TRIGGERED" = "1" ]; then
+  write_rollover_result_file "$CHOSEN" true false "$CANDIDATE_N" "$ACTIONABLE_N" true "$MODE" "actionable-rollover"
   echo "rollover_triggered=1"
 else
+  RES_ACTIONABLE=false
+  RES_WAITING=false
+  RES_REASON=""
+  if [ -n "$CHOSEN" ]; then
+    if [ "$CHOSEN_ACTIONABLE" = "1" ] && [ "$REQUESTED_ALREADY" = "1" ]; then
+      RES_ACTIONABLE=true
+      RES_REASON="actionable-rollover-existing"
+    elif [ "$CHOSEN_ACTIONABLE" != "1" ]; then
+      RES_WAITING=true
+      RES_REASON="owner-not-actionable"
+    else
+      RES_REASON="rollover-write-failed"
+    fi
+  elif [ "$WAITING" = "1" ]; then
+    RES_WAITING=true
+    RES_REASON="owner-not-actionable"
+  elif [ "$CANDIDATE_N" -gt 0 ]; then
+    RES_REASON="no-actionable-rollover"
+  else
+    RES_REASON="no-candidates"
+  fi
+  write_rollover_result_file "$CHOSEN" "$RES_ACTIONABLE" "$RES_WAITING" "$CANDIDATE_N" "$ACTIONABLE_N" false "$MODE" "$RES_REASON"
   if [ "$WAITING" = "1" ]; then
     echo "rollover: request queued for a waiting session; switch happens after the Bot resumes"
     echo "rollover_waiting=1"

@@ -11,9 +11,10 @@
 #   * rc=1 when nothing durable was saved (packaging failed and the branch push
 #     could not cover it), so the workflow surfaces the failure instead of
 #     pretending;
-#   * $RUNNER_TEMP/snapshot-env.durable is written only when the branch push
-#     runs and succeeds; the relay waits for it only while a rollover request
-#     is pending.
+#   * $RUNNER_TEMP/snapshot-env.durable is written by snapshotctl.py only when
+#     the branch push runs and succeeds; since R4067 it is a diagnostic /
+#     compatibility marker only (the relay no longer waits for it; durable
+#     recovery intents live in loop-controller state).
 #   * the 30s advisory and the non-opencode 60s budget are printed here.
 #
 # Environment knobs (all optional):
@@ -30,8 +31,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 : "${TARGETS_DIR:?TARGETS_DIR must be set}"
 : "${SESSIONS_REPO:?SESSIONS_REPO must be set}"
 
-# R2766: the relay waits for this marker.  A stale marker from a previous step
-# would make a failed push look durable, so remove it before doing any work.
+# R2766/R4067: the relay no longer waits for this marker, but remove a stale
+# marker before doing any work so any compatibility reader only observes this
+# run's branch-push result.
 rm -f "${RUNNER_TEMP:-/tmp}/snapshot-env.durable" 2>/dev/null || true
 
 # R3226: the OpenCode step can return while its bridge daemon is still alive.

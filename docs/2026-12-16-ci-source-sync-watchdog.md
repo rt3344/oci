@@ -23,6 +23,11 @@ docs/**
 opencode.json
 ```
 
+R4067 起必填清单包含 `scripts/round_outcome.py` 与
+`scripts/loop_controller.py`；缺少任一文件 `sync.sh --validate`/同步校验会
+直接失败并保留 oci last-good（watchdog 若仍找不到 `loop_controller.py` 会
+告警并拒绝派发，fail-closed）。
+
 绝不触碰 `.github/workflows/watchdog.yml` 或任何未受管路径。无差异不提交；
 有差异提交 `sync: CI source from sessions@<sha>` 并推 oci `main`；推送被拒时
 fetch + rebase 重试一次；任何校验/提交/推送/变基失败都会回滚目标到 HEAD，

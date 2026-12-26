@@ -969,42 +969,13 @@ handle_quota() {
     # the lane 429 must still feed the per-session rollover decision. Only this
     # session is evaluated (an earlier first-429 session on another lane must
     # not hide it), and no canonical stop/blacklist/record path is touched.
-    sid=""
-    [[ "$line" =~ .*session=([^\ ,\)]+).* ]] && sid="${BASH_REMATCH[1]}"
-    # R3967: plugin logs redact session ids to their 8-char prefix (`ses_abcd…`).
-    # The full id exists only in durable 429 evidence, so a truncated log id is
-    # resolved from that file and only when the prefix + provider + current run
-    # identify exactly ONE session. Missing/ambiguous evidence fails closed (no
-    # writer call, no guessing); a complete valid id keeps the direct path.
-    if [[ "$sid" == ses_*… ]]; then
-      sid_prefix=${sid%…}
-      ev_path=${QUOTA_429_EVIDENCE_PATH:-$HOME/.config/opencode/quota-429-evidence.json}
-      ev_run=${GITHUB_RUN_ID:-}
-      ev_matches=""
-      if [ -f "$ev_path" ] && command -v jq >/dev/null 2>&1; then
-        ev_matches=$(jq -r --arg p "$sid_prefix" --arg prov "$err_provider" --arg run "$ev_run" '
-          [ (.sessions // {}) | to_entries[]
-            | select(.key | startswith($p))
-            | select((.value.provider // "") == $prov)
-            | select($run == "" or (.value.run // "") == $run)
-            | .key ] | unique | .[]
-        ' "$ev_path" 2>/dev/null || true)
-      fi
-      ev_count=0
-      while IFS= read -r _ev_line; do
-        [ -n "$_ev_line" ] && ev_count=$((ev_count + 1))
-      done <<< "$ev_matches"
-      if [ "$ev_count" = "1" ]; then
-        sid="$ev_matches"
-      else
-        log "extra-exit 429 truncated session id ($sid_prefix…); evidence match count=${ev_count:-0} (provider=$err_provider, run=${ev_run:-?}); ignoring writer"
-        sid=""
-      fi
-    fi
-    if [[ "$sid" =~ ^ses_[A-Za-z0-9_-]+$ ]] \
-       && [ -n "${SCRIPT_DIR:-}" ] \
+    # R3955/R4067: extra-exit 429 handling is driven by durable structured
+    # evidence (provider + current run), NOT by parsing/truncated session ids
+    # from this log line. The writer selects the lane's unique evidence session
+    # itself and fails closed when the evidence is missing/ambiguous.
+    if [ -n "${SCRIPT_DIR:-}" ] \
        && [ -f "$SCRIPT_DIR/write-rollover-requests.sh" ]; then
-      ROLLOVER_ONLY_SID="$sid" ROLLOVER_429_COUNTER=0 \
+      ROLLOVER_ONLY_PROVIDER="$err_provider" ROLLOVER_429_COUNTER=0 \
         bash "$SCRIPT_DIR/write-rollover-requests.sh" "429-extra-exit" \
         >> "${WATCH_LOG:-/dev/null}" 2>&1 || true
     fi

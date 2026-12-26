@@ -1,6 +1,6 @@
-# 主 Bot `/start` 唤醒 CI（R3945；R3946 来源区分；R3952 双门槛预算门）
+# 主 Bot `/start` 唤醒 CI（R3945；R3946 来源区分；R3952 双门槛预算门；R4067 controller 状态门）
 
-日期：2026-12-17
+日期：2026-12-17（2026-12-26 更新：R4067 watchdog 读取持久 loop-controller 状态并支持显式恢复 paused controller）
 
 ## 问题
 
@@ -34,6 +34,25 @@
 - 没有命中、凭据缺失或 Telegram/JSON 失败时保持原有看门狗行为；失败只告警，
   不把一次窥视故障当成启动信号。
 - 有 iterate run 在飞时不窥视，避免与桥的 `getUpdates` 并发（Telegram 409）。
+
+## R4067 更新：持久 controller 状态门
+
+- watchdog 在所有预算/窗口检查通过后、dispatch 之前读取
+  `loop_controller.py status --watchdog --repair-expired --now ...`（GitHub
+  Contents API 状态分支；读取最多尝试 3 次，失败间退避）。状态不可用/API 403
+  时 fail-closed 告警并退出，下个 tick 重试，不盲目派发。
+- controller `state=paused` 时：普通自动 tick（`wake=false`）不派发；
+  `/start`（`wake=true`）视为运营者的显式用户恢复，允许继续派发，随后
+  iterate 的 `Resume loop on manual dispatch`（`start_source=user`）调用
+  `loop_controller.py resume` 清除 controller 暂停并重置计数器，把活跃
+  recovery 标记过期、删除已物化请求文件（之后 restore 回来的旧快照请求由
+  prepare 的 stale 清理移除）。
+- controller `state=running|recovering` 且 `dispatch_allowed=true` 时按原
+  规则派发；`dispatch_allowed=false` 时记录原因并跳过，不派发。
+- `/start` 仍不绕过禁用 workflow 与预算门槛（用户门槛 30 分钟）；自动
+  dispatch（`start_source=auto`）仍不会清 `CI_LOOP_PAUSED` 或 controller 暂停。
+- dispatch 失败时先查 run list 是否已有活跃 successor；找到则视为成功，
+  无法验证 run list（API 403/瞬时失败）时不重复派发并告警退出。
 
 ## 边界
 

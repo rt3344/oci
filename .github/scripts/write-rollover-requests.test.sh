@@ -79,7 +79,7 @@ reqs() { ls "$DIR" 2>/dev/null | grep -c '\.json$' || true; }
 req_has() { [ -s "$DIR/$1.json" ] && jq -e "$2" "$DIR/$1.json" >/dev/null 2>&1; }
 
 out=""; rc=0
-run_w() { out=$(HOME="$H" GITHUB_RUN_ID="$RUNID" bash "$W" "${1:-429-streak-1}" 2>&1); rc=$?; }
+run_w() { out=$(HOME="$H" GITHUB_RUN_ID="$RUNID" ROLLOVER_RESULT_FILE="$tmp/rollover-result.json" bash "$W" "${1:-429-streak-1}" 2>&1); rc=$?; }
 run_w_only() { out=$(HOME="$H" GITHUB_RUN_ID="$RUNID" ROLLOVER_ONLY_SID="$1" bash "$W" "${2:-429-streak-1}" 2>&1); rc=$?; }
 grep_out() { grep -q -- "$1" <<< "$out"; }
 marker() {
@@ -183,6 +183,59 @@ run_w
 ck "a lone exit still waits for its own second consecutive 429" \
   "$([ "$(reqs)" -eq 1 ] && req_has ses_A '.sid == "ses_A"' \
      && grep_out 'action=rollover reason=single-second-429' && echo 0 || echo 1)"
+
+# --- structured provider selection (R4067: no log sid lookup) --------------
+prov_ev() { # prov_ev <file> <json-sessions>
+  printf '{"sessions":%s}\n' "$2" > "$1"
+}
+run_w_prov() { out=$(HOME="$H" GITHUB_RUN_ID="$RUNID" ROLLOVER_ONLY_PROVIDER="$1" \
+  ROLLOVER_RESULT_FILE="$tmp/rollover-result.json" bash "$W" "${2:-429-extra-exit}" 2>&1); rc=$?; }
+
+mkroot; reg; chat tg-chats.json ses_LaneA ""
+prov_ev "$OC/quota-429-evidence.json" "{\"ses_LaneA\":{\"run\":\"$RUNID\",\"first429At\":1000,\"last429At\":1000,\"streak\":2,\"provider\":\"opencode-x6\"}}"
+rm -f "$tmp/rollover-result.json"
+run_w_prov opencode-x6
+ck "provider filter selects the unique evidence session and writes one request" \
+  "$([ "$(reqs)" -eq 1 ] && req_has ses_LaneA '.sid == "ses_LaneA"' && echo 0 || echo 1)"
+ck "provider-filtered writer emits structured rollover result (actionable)" \
+  "$(jq -e --arg sid ses_LaneA '.schema_version == 1 and .present == true and .chosen_sid == $sid and .chosen_actionable == true and .waiting == false and .triggered == true and .candidates == 1 and .reason == "actionable-rollover"' "$tmp/rollover-result.json" >/dev/null && echo 0 || echo 1)"
+
+mkroot; reg; chat tg-chats.json ses_LaneA ""
+prov_ev "$OC/quota-429-evidence.json" "{\"ses_LaneA\":{\"run\":\"other-run\",\"first429At\":1000,\"last429At\":1000,\"streak\":2,\"provider\":\"opencode-x6\"}}"
+rm -f "$tmp/rollover-result.json"
+run_w_prov opencode-x6
+ck "provider filter with no matching (provider, run) evidence fails closed" \
+  "$([ "$rc" -eq 0 ] && [ "$(reqs)" -eq 0 ] && grep -q 'has 0 matching structured evidence' <<< "$out" \
+     && jq -e '.chosen_sid == "" and .chosen_actionable == false and .candidates == 0' "$tmp/rollover-result.json" >/dev/null && echo 0 || echo 1)"
+
+mkroot; reg; chat tg-chats.json ses_LaneA ""; chat tg-chats-bot6.json ses_LaneB ""
+prov_ev "$OC/quota-429-evidence.json" "{\"ses_LaneA\":{\"run\":\"$RUNID\",\"first429At\":1000,\"last429At\":1000,\"streak\":2,\"provider\":\"opencode-x6\"},\"ses_LaneB\":{\"run\":\"$RUNID\",\"first429At\":2000,\"last429At\":2000,\"streak\":2,\"provider\":\"opencode-x6\"}}"
+rm -f "$tmp/rollover-result.json"
+run_w_prov opencode-x6
+ck "provider filter rejects ambiguous evidence sessions (fail closed)" \
+  "$([ "$rc" -eq 0 ] && [ "$(reqs)" -eq 0 ] && grep -q 'has 2 matching structured evidence' <<< "$out" \
+     && jq -e '.chosen_actionable == false and .candidates == 0' "$tmp/rollover-result.json" >/dev/null && echo 0 || echo 1)"
+
+mkroot; reg; chat tg-chats.json ses_LaneA ""
+prov_ev "$OC/quota-429-evidence.json" "{\"ses_LaneA\":{\"run\":\"$RUNID\",\"first429At\":1000,\"last429At\":1000,\"streak\":2,\"provider\":\"opencode-x6\"}}"
+rm -f "$tmp/rollover-result.json"
+run_w_prov 'invalid provider'
+ck "invalid provider filter fails closed" \
+  "$([ "$rc" -eq 0 ] && [ "$(reqs)" -eq 0 ] && echo 0 || echo 1)"
+
+# structured owner-not-actionable waiting result for the loop controller
+mkroot; reg; chat tg-chats.json ses_A ""
+ev ses_A 1000 1000 2
+printf '{"bots":{"primary":{"stopped":true,"sids":[]}}}\n' > "$OC/loop-ctl.json"
+run_w
+ck "waiting owner result exposes owner-not-actionable to controller" \
+  "$(jq -e '.waiting == true and .chosen_actionable == false and .chosen_sid == "ses_A" and .reason == "owner-not-actionable" and .candidates == 1' "$tmp/rollover-result.json" >/dev/null && echo 0 || echo 1)"
+
+mkroot; reg; chat tg-chats.json ses_A ""
+ev ses_A 1000 1000 1
+run_w
+ck "single first-429 result is non-actionable (canonical route rotation only)" \
+  "$(jq -e '.chosen_actionable == false and .waiting == false and .candidates == 1' "$tmp/rollover-result.json" >/dev/null && echo 0 || echo 1)"
 
 # --- legacy evidence (no streak field) uses the global counter ------------
 mkroot; reg; chat tg-chats.json ses_A ""

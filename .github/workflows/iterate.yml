@@ -203,7 +203,22 @@ jobs:
           budget_blocked=false
           if [ "${SMOKE:-false}" != "true" ]; then
             if [ -f .github/scripts/run-budget.sh ]; then
-              if budget_out=$(bash .github/scripts/run-budget.sh check --mode "${CI_RUN_BUDGET_START_MODE:-auto}" 2>&1); then
+              # R4067: GitHub API 403/5xx are retried with backoff before
+              # skipping; a persistent failure fails closed and is visible.
+              budget_ok=0
+              for attempt in 1 2 3; do
+                if budget_out=$(bash .github/scripts/run-budget.sh check --mode "${CI_RUN_BUDGET_START_MODE:-auto}" 2>&1); then
+                  budget_ok=1
+                  break
+                fi
+                if printf '%s' "$budget_out" | grep -qiE '403|rate.?limit|HTTP 5[0-9][0-9]|API'; then
+                  echo "::warning::run-budget check attempt $attempt failed (API 403/transient); retrying"
+                  sleep $((attempt * 3))
+                  continue
+                fi
+                break
+              done
+              if [ "$budget_ok" = "1" ]; then
                 printf '%s\n' "$budget_out" | grep -v '^ledger=' || true
                 bavail=$(printf '%s\n' "$budget_out" | sed -n 's/^available=//p' | tail -1)
                 if [ "$bavail" = "false" ]; then
@@ -601,6 +616,16 @@ jobs:
         # repo variables (no fallback literals).
         run: timeout 300 bash .github/scripts/egress-config.test.sh
 
+      - name: Self-test unified round outcome
+        # R4067: schema-v1 Round Outcome contract + legacy artifact migration
+        # and fail-closed validation (including 51888052550 replay).
+        run: timeout 120 bash .github/scripts/round_outcome.test.sh
+
+      - name: Self-test loop controller
+        # R4067: decision table, durable state/CAS, recovery ack/TTL/attempts,
+        # idempotent relay key, watchdog status and API 403 fail-closed.
+        run: timeout 300 bash .github/scripts/loop_controller.test.sh
+
       - name: Self-test gradual-recovery run budget
         # R3952: 10s->1s recovery, automatic starts need >=90m and user starts
         # need >=30m with no reset bypass, and only actual OpenCode runtime is
@@ -792,9 +817,22 @@ jobs:
           if [ "$win_blocked" = "true" ]; then
             avail="false"
           else
-            out=$(bash "$GITHUB_WORKSPACE/.github/scripts/run-budget.sh" reserve \
-              --repo "$repo" --token "$token" --now "$now" --mode "$mode" 2>&1)
-            rc=$?
+            rc=1
+            out=""
+            for attempt in 1 2 3; do
+              out=$(bash "$GITHUB_WORKSPACE/.github/scripts/run-budget.sh" reserve \
+                --repo "$repo" --token "$token" --now "$now" --mode "$mode" 2>&1)
+              rc=$?
+              if [ "$rc" = "0" ]; then
+                break
+              fi
+              if printf '%s' "$out" | grep -qiE '403|rate.?limit|HTTP 5[0-9][0-9]|API'; then
+                echo "::warning::run-budget reserve attempt $attempt failed (API 403/transient); retrying"
+                sleep $((attempt * 3))
+                continue
+              fi
+              break
+            done
             printf '%s\n' "$out" | grep -v '^ledger=' || true
             if [ "$rc" = "0" ]; then
               avail=$(field "$out" available)
@@ -852,6 +890,10 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && github.event.inputs.smoke != 'true' && github.event.inputs.relay != 'true' && github.event.inputs.start_source != 'auto' && steps.lock.outputs.acquired == 'true' && steps.run_budget.outputs.available != 'false'
         env:
           GH_TOKEN: ${{ secrets.CROSS_PAT }}
+          SESSIONS_REPO: ${{ vars.SESSIONS_REPO || 'Hi0721yep/ocs' }}
+          CI_CONTROL_STATE_REPO: ${{ vars.CI_CONTROL_STATE_REPO }}
+          CI_CONTROL_STATE_BRANCH: ${{ vars.CI_CONTROL_STATE_BRANCH }}
+          CI_CONTROL_STATE_PATH: ${{ vars.CI_CONTROL_STATE_PATH }}
         run: |
           set +e
           repo="${{ github.repository }}"
@@ -867,6 +909,14 @@ jobs:
             echo "manual dispatch resumed the loop (CI_LOOP_PAUSED=false, CI_FAIL_STREAK=0, CI_429_STREAK=0)"
           else
             echo "manual dispatch reset CI_FAIL_STREAK and CI_429_STREAK; loop was not paused"
+          fi
+          # A manual/user start is the explicit resume path for the durable
+          # controller too; clear any controller pause and stale materialized
+          # recovery intent before the round's prepare step runs after restore.
+          if [ -f "$GITHUB_WORKSPACE/.github/scripts/loop_controller.py" ]; then
+            python3 "$GITHUB_WORKSPACE/.github/scripts/loop_controller.py" resume \
+              --run-id "${GITHUB_RUN_ID:-manual}" --home "$HOME" --now "$(date +%s)" \
+              || echo "::warning::loop controller resume failed; prepare step will fail closed if state is unavailable"
           fi
 
       - name: Prepare target workspace
@@ -904,6 +954,54 @@ jobs:
           # sessions at boot). Set the repo variable to 1 to force availability.
           ENV_ALLOW_STALE_RELEASE: ${{ vars.ENV_ALLOW_STALE_RELEASE || '0' }}
         run: bash -e "$GITHUB_WORKSPACE/.github/scripts/restore-workspace.sh"
+
+      - name: Prepare loop controller recovery
+        id: loop_prepare
+        # Durable control state lives outside the $HOME snapshot. After restore,
+        # consume a pending recovery intent exactly once: materialize its legacy
+        # bridge request files and persist the ack BEFORE OpenCode starts. A
+        # state backend failure fails closed (no round, no relay).
+        if: steps.lock.outputs.acquired == 'true' && steps.run_budget.outputs.available != 'false' && steps.restore_ws.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.CROSS_PAT }}
+          SESSIONS_REPO: ${{ vars.SESSIONS_REPO || 'Hi0721yep/ocs' }}
+          CI_CONTROL_STATE_REPO: ${{ vars.CI_CONTROL_STATE_REPO }}
+          CI_CONTROL_STATE_BRANCH: ${{ vars.CI_CONTROL_STATE_BRANCH }}
+          CI_CONTROL_STATE_PATH: ${{ vars.CI_CONTROL_STATE_PATH }}
+        run: |
+          set +e
+          ctrl="$GITHUB_WORKSPACE/.github/scripts/loop_controller.py"
+          out="$RUNNER_TEMP/loop-prepare.out"
+          if [ ! -f "$ctrl" ]; then
+            echo "::error::loop_controller.py unavailable; refusing to start the round (fail-closed)"
+            exit 1
+          fi
+          python3 "$ctrl" prepare --run-id "${GITHUB_RUN_ID:-unknown}" \
+            --home "$HOME" --egress-dir "${EGRESS_STATE_DIR:-$RUNNER_TEMP/egress}" \
+            --now "$(date +%s)" --out "$out"
+          rc=$?
+          pf() { sed -n "s/^$1=//p" "$out" 2>/dev/null | tail -1; }
+          {
+            echo "prepared=$(pf prepared)"
+            echo "state_unavailable=$(pf state_unavailable)"
+            echo "recovery_id=$(pf recovery_id)"
+            echo "recovery_kind=$(pf recovery_kind)"
+            echo "recovery_state=$(pf recovery_state)"
+            echo "recovery_attempts=$(pf recovery_attempts)"
+            echo "materialized=$(pf materialized)"
+            echo "expired=$(pf expired)"
+            echo "paused_reason=$(pf paused_reason)"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$rc" != "0" ] || [ "$(pf state_unavailable)" = "true" ]; then
+            echo "::error::loop controller state unavailable ($(pf error)); refusing to start the round (fail-closed)"
+            exit 1
+          fi
+          if [ "$(pf prepared)" != "true" ]; then
+            echo "::error::loop controller did not prepare this run (loop=$(pf loop) reason=$(pf paused_reason)); refusing to start the round"
+            exit 1
+          fi
+          echo "loop prepare: recovery_id=$(pf recovery_id) kind=$(pf recovery_kind) state=$(pf recovery_state) attempts=$(pf recovery_attempts) materialized=$(pf materialized)"
+
       - name: Select egress proxy
         id: select_egress
         # R2562：整个 run 只在这里选一次出口。
@@ -1104,6 +1202,7 @@ jobs:
         if: always() && github.event.inputs.smoke != 'true' && steps.lock.outputs.acquired == 'true'
         env:
           GH_TOKEN: ${{ secrets.CROSS_PAT }}
+          SESSIONS_REPO: ${{ vars.SESSIONS_REPO || 'Hi0721yep/ocs' }}
           ROLLOVER_ON_429: ${{ vars.ROLLOVER_ON_429 || '1' }}
           R2651_REPO: ${{ github.repository }}
           R2651_RUN_OUTCOME: ${{ steps.run_opencode.outcome }}
@@ -1127,6 +1226,10 @@ jobs:
           R2651_WINDOW_ERROR: ${{ steps.run_budget.outputs.window_error }}
           R2651_RECOVERY: ${{ github.event.inputs.recovery }}
           R2651_RECOVERY_AUTO: ${{ vars.CI_RECOVERY_AUTO || '1' }}
+          R2651_EXIT_CODE: ${{ steps.run_opencode.outputs.exit_code }}
+          CI_CONTROL_STATE_REPO: ${{ vars.CI_CONTROL_STATE_REPO }}
+          CI_CONTROL_STATE_BRANCH: ${{ vars.CI_CONTROL_STATE_BRANCH }}
+          CI_CONTROL_STATE_PATH: ${{ vars.CI_CONTROL_STATE_PATH }}
           SPLIT_SIZE: ${{ inputs.split_size }}
         run: |
           set +e
@@ -1244,15 +1347,18 @@ jobs:
           # this pid; if the runner killed the background job between steps,
           # they fall back to the original synchronous run (worst case = old
           # timing).
-          # R2766 (operator: "为什么429换会话不会自动触发了"): the launch must NOT
-          # run before write-rollover-requests.sh. The request lives only in
-          # $HOME, so the env snapshot is its sole durable carrier across runs;
-          # the old unconditional launch at the top of this step captured $HOME
-          # before the request existed (2026-11-17 10:46: snapshot started at
-          # :05.8, request written at :06.98 → successor restored a 10:44 branch
-          # without it, automatic switch silently lost). Normal rounds keep the
-          # early start; quota rounds call start_snapshot only after the writer
-          # has persisted the request AND the reset counters.
+          # R2766 (operator: "为什么429换会话不会自动触发了"): quota rounds
+          # still write the legacy request/evidence before start_snapshot.
+          # R4067 moved authoritative actionable recovery into durable
+          # loop-controller state, and the next round's prepare materializes it
+          # after restore, so relay no longer waits for this snapshot; keeping
+          # the write before capture still preserves legacy/evidence
+          # compatibility (the old unconditional launch captured $HOME before
+          # the request existed: 2026-11-17 10:46 snapshot started at :05.8,
+          # request written at :06.98 → successor restored a 10:44 branch
+          # without it). Normal rounds keep the early start; quota rounds call
+          # start_snapshot only after the writer has persisted the request AND
+          # reset counters.
           snapshot_started=0
           start_snapshot() {
             [ "$snapshot_started" = 1 ] && return 0
@@ -1317,6 +1423,45 @@ jobs:
           window_resume_at=""
           window_error_flag=false
           window_prestart_hold=false
+          controller_hold=false
+          controller_action=""
+          controller_reason=""
+          controller_decision_id=""
+          controller_recovery_id=""
+          controller_relay_key=""
+          controller_paused=false
+          controller_allow=false
+          controller_decided=false
+          controller_rc=0
+          controller_delay=0
+          recovery_dispatch_uncertain=false
+          cancelled_successor=""
+          round_outcome_file="$RUNNER_TEMP/round-outcome.json"
+          round_outcome_valid=false
+          # Unified Round Outcome: normalize plugin/runner artifacts into the
+          # schema-v1 contract before any policy branch. Invalid/missing
+          # outcomes stay fail-closed in the controller (pause, never relay).
+          if [ -f "$GITHUB_WORKSPACE/.github/scripts/round_outcome.py" ]; then
+            if python3 "$GITHUB_WORKSPACE/.github/scripts/round_outcome.py" build-legacy \
+                 --out "$round_outcome_file" --artifacts-dir "$RUNNER_TEMP" \
+                 --home "$HOME" --run-id "${GITHUB_RUN_ID:-local}" --now "$(date +%s)" \
+                 --outcome "${R2651_RUN_OUTCOME:-}" --watcher-stop "$watcher_stop" \
+                 --watcher-reason "$watcher_reason" --round-success "$round_success" \
+                 --round-200-count "$round_200_count" --quota-stop "$quota_stop" \
+                 --round-end-extra "$round_end_extra" --select-outcome "$select_outcome" \
+                 --select-reason "$select_reason" --restore-outcome "$restore_outcome" \
+                 --budget-timeout "$budget_timeout" --recovery "${R2651_RECOVERY:-false}" \
+                 --exit-code "${R2651_EXIT_CODE:-}" --source "failure_guard" \
+                 > "$RUNNER_TEMP/round-outcome.build.log" 2>&1; then
+              grep -q '^valid=true$' "$RUNNER_TEMP/round-outcome.build.log" && round_outcome_valid=true
+              echo "::notice::round outcome: terminal=$(sed -n 's/^terminal=//p' "$RUNNER_TEMP/round-outcome.build.log" | tail -1) outcome_id=$(sed -n 's/^outcome_id=//p' "$RUNNER_TEMP/round-outcome.build.log" | tail -1) session=$(sed -n 's/^session=//p' "$RUNNER_TEMP/round-outcome.build.log" | tail -1)"
+            else
+              echo "::warning::round outcome build failed (fail-closed): $(tail -2 "$RUNNER_TEMP/round-outcome.build.log" 2>/dev/null | tr '\n' ' ')"
+            fi
+          else
+            echo "::error::round_outcome.py unavailable; controller will fail closed"
+          fi
+          echo "round_outcome_valid=$round_outcome_valid" >> "$GITHUB_OUTPUT"
           # R3978: live start-window check before automatic relay/recovery.
           # Missing/failed/malformed helper fails closed (holds the relay).
           check_start_window_now() {
@@ -1383,6 +1528,9 @@ jobs:
             fi
           }
           emit_allow_relay() {
+            if [ "$controller_hold" != "true" ]; then
+              apply_loop_controller_gate
+            fi
             apply_start_window_gate
             apply_budget_gate
             echo "allow_relay=$allow" >> "$GITHUB_OUTPUT"
@@ -1406,6 +1554,7 @@ jobs:
             if [ "$window_error_in" = "true" ]; then window_error_flag=true; fi
             allow=false
             window_prestart_hold=true
+            controller_hold=true
             echo "window_prestart_hold=true" >> "$GITHUB_OUTPUT"
             echo "::notice::automatic start window unavailable before start; holding the relay without touching failure streaks"
             emit_allow_relay
@@ -1421,6 +1570,7 @@ jobs:
             budget_resume_at="$budget_next_at"
             budget_error_flag="$budget_error"
             allow=false
+            controller_hold=true
             echo "budget_prestart_hold=true" >> "$GITHUB_OUTPUT"
             echo "::notice::run budget unavailable before start; holding the relay without touching failure streaks"
             emit_allow_relay
@@ -1432,6 +1582,95 @@ jobs:
           # after 3 consecutive rounds without ANY real healthy turn.
           # R2596/R2617: an exhausted free-tier egress is external, so a single
           # egress-only failure relays immediately with a growing backoff.
+          apply_loop_controller_gate() {
+            local ctrl="$GITHUB_WORKSPACE/.github/scripts/loop_controller.py"
+            local cout crc cfield cextra cact cpause callow
+            if [ "$controller_decided" != "true" ]; then
+              controller_action="hold"
+              controller_allow=false
+              controller_paused=false
+              controller_rc=0
+              if [ ! -f "$ctrl" ]; then
+                controller_action="hold"
+                controller_rc=1
+                controller_reason="loop_controller_unavailable_fail_closed"
+                echo "::warning::loop_controller.py unavailable; holding relay (fail-closed; no persistent pause)"
+              else
+                cout=$(python3 "$ctrl" decide \
+                  --outcome-file "$round_outcome_file" \
+                  --rollover-result-file "$RUNNER_TEMP/rollover-result.json" \
+                  --lane-request-dir "$HOME/.config/opencode/exit-lane-requests" \
+                  --cancelled-successor "$cancelled_successor" \
+                  --now "$(date +%s)" 2>&1)
+                crc=$?
+                controller_rc="$crc"
+                printf '%s\n' "$cout" | grep -v '^$' | sed 's/^/  controller: /' || true
+                cfield() { printf '%s\n' "$cout" | sed -n "s/^$1=//p" | tail -1; }
+                cact=$(cfield action)
+                [ -n "$cact" ] && controller_action="$cact"
+                controller_reason=$(cfield reason)
+                controller_decision_id=$(cfield decision_id)
+                controller_recovery_id=$(cfield recovery_id)
+                controller_relay_key=$(cfield relay_key)
+                cextra=$(cfield recovery_attempts)
+                case "$cextra" in ''|*[!0-9]*) ;; *) echo "recovery_attempts=$cextra" >> "$GITHUB_OUTPUT" ;; esac
+                cextra=$(cfield no_progress_streak)
+                case "$cextra" in ''|*[!0-9]*) ;; *) echo "no_progress_streak=$cextra" >> "$GITHUB_OUTPUT" ;; esac
+                cextra=$(cfield retry_delay)
+                case "$cextra" in ''|*[!0-9]*) controller_delay=0 ;; *) controller_delay="$cextra" ;; esac
+                callow=$(cfield controller_allow_relay)
+                cpause=$(cfield pause_loop)
+                # Only a committed controller decision authorizes a relay; a
+                # fail-closed hold from an unavailable state backend must not
+                # become a permanent CI_LOOP_PAUSED operator stop. Likewise
+                # only an explicit controller pause action sets the persistent
+                # pause flag (transient API 403/5xx stays retryable).
+                if [ "$crc" = "0" ] && [ "$callow" = "true" ] \
+                   && [ "$controller_action" != "hold" ] && [ "$controller_action" != "pause" ]; then
+                  controller_allow=true
+                fi
+                if [ "$crc" = "0" ] && [ "$cpause" = "true" ] && [ "$controller_action" = "pause" ]; then
+                  controller_paused=true
+                fi
+              fi
+              controller_decided=true
+              echo "controller_action=${controller_action:-hold}" >> "$GITHUB_OUTPUT"
+              echo "controller_reason=${controller_reason:-}" >> "$GITHUB_OUTPUT"
+              echo "controller_decision_id=${controller_decision_id:-}" >> "$GITHUB_OUTPUT"
+              echo "recovery_id=${controller_recovery_id:-}" >> "$GITHUB_OUTPUT"
+              echo "relay_key=${controller_relay_key:-}" >> "$GITHUB_OUTPUT"
+              echo "controller_paused=${controller_paused:-false}" >> "$GITHUB_OUTPUT"
+              if [ "$controller_delay" -gt 0 ] 2>/dev/null; then
+                echo "relay_delay=$controller_delay" >> "$GITHUB_OUTPUT"
+              fi
+              if [ "$controller_paused" = "true" ]; then
+                if [ -n "$repo" ]; then
+                  gh variable set CI_LOOP_PAUSED --body true --repo "$repo" >/dev/null 2>&1 || true
+                fi
+                echo "::error::loop controller paused the loop: ${controller_reason:-unknown}"
+              elif [ "$controller_rc" != "0" ] || [ "$controller_action" = "hold" ]; then
+                echo "::warning::loop controller unavailable/holding relay (fail-closed): ${controller_reason:-unknown}"
+              fi
+            fi
+            # R4067: the controller's action is the single allow_relay
+            # authority. Legacy branches only feed evidence/diagnostics (old
+            # counters stay for display and migration compatibility).
+            if [ "$controller_allow" = "true" ] && [ "$controller_rc" = "0" ] \
+               && [ "$controller_action" != "hold" ] && [ "$controller_paused" != "true" ]; then
+              allow=true
+            else
+              allow=false
+            fi
+            if [ "${recovery_dispatched_flag:-false}" = "true" ]; then
+              # Clean-room recovery was already dispatched as the successor.
+              allow=false
+            fi
+            if [ "${recovery_dispatch_uncertain:-false}" = "true" ]; then
+              # The recovery dispatch may have been accepted but the run list
+              # could not be read: never fall back to a second dispatch/relay.
+              allow=false
+            fi
+          }
           egress_only=false
           # R2655: egress-only is keyed on quota evidence, not on "zero 200s".
           # A round that produced fewer than 10 healthy turns (low200) is still
@@ -1623,8 +1862,7 @@ jobs:
                 if bash "$GITHUB_WORKSPACE/.github/scripts/bot-sessions-active.sh"; then
                   echo "::notice::quota 429 round $q429 (CI_429_STREAK, egress-only #$next) but at least one bot is still outputting; relaying instead of pausing"
                 else
-                  gh variable set CI_LOOP_PAUSED --body true --repo "$repo" >/dev/null 2>&1 || true
-                  echo "::error::$next consecutive egress-only rounds without a healthy turn (CI_EGRESS_STREAK=$next/3) and no bot is outputting (all ended/stopped/errored); CI_LOOP_PAUSED=true, no successor"
+                  echo "::error::$next consecutive egress-only rounds without a healthy turn (CI_EGRESS_STREAK=$next/3) and no bot is outputting (all ended/stopped/errored); controller no-progress pause policy applies; no successor"
                   echo "quota_round_limit=true" >> "$GITHUB_OUTPUT"
                   echo "egress_retry=true" >> "$GITHUB_OUTPUT"
                   echo "egress_retry_count=$next" >> "$GITHUB_OUTPUT"
@@ -1666,6 +1904,28 @@ jobs:
           RECOVERY_COOLDOWN_S=1800
           maybe_dispatch_recovery() {
             local why="$1" last now out rc
+            # R4067: the loop controller owns the single allow/dispatch
+            # authority. A clean-room recovery is a retry action only when
+            # the controller decided retry/retry_infra; a pause or state hold
+            # suppresses the direct dispatch too.
+            apply_loop_controller_gate
+            case "$controller_action" in
+              retry|retry_infra) ;;
+              *)
+                echo "::notice::loop controller action=${controller_action:-hold} (${controller_reason:-unknown}) does not authorize a clean recovery dispatch"
+                return 1
+                ;;
+            esac
+            if [ "$allow" != "true" ]; then
+              echo "::notice::loop controller hold suppresses clean recovery dispatch (${controller_reason:-unknown})"
+              return 1
+            fi
+            # Honor the controller's bounded retry backoff before the
+            # automatic start-window re-check and dispatch.
+            if [ "${controller_delay:-0}" -gt 0 ] 2>/dev/null; then
+              echo "::notice::controller retry backoff: waiting ${controller_delay}s before clean recovery dispatch"
+              sleep "$controller_delay"
+            fi
             # R3978: clean recovery dispatch is an automatic start. Check the
             # start window before the budget gate and never dispatch outside
             # it; only suppress an otherwise allowed relay (real pauses keep
@@ -1710,11 +1970,49 @@ jobs:
             rc=$?
             if [ "$rc" != "0" ]; then
               echo "$out"
-              echo "::warning::clean recovery dispatch failed; falling back to the normal round policy"
+              # R4067: a failed CLI call may still have been accepted. Verify a
+              # successor exists (excluding this run) before falling back to
+              # any other dispatch; an unverifiable run list fails closed.
+              live_ok=0
+              successor_live=0
+              successor_id=""
+              if live_after=$(gh run list --repo "$repo" --workflow iterate.yml --limit 20 \
+                   --json databaseId,status 2>/dev/null) \
+                 && successor_id=$(printf '%s' "$live_after" | jq -r --arg self "${GITHUB_RUN_ID:-}" '
+                      [ .[] | select((.databaseId|tostring) != $self)
+                        | select(.status == "in_progress" or .status == "queued" or .status == "pending" or .status == "waiting" or .status == "requested")
+                        | .databaseId ] | first // empty' 2>/dev/null); then
+                live_ok=1
+                [ -n "$successor_id" ] && successor_live=1
+              fi
+              if [ "$successor_live" = "1" ]; then
+                echo "clean recovery: successor $successor_id already queued after failed dispatch output; treating dispatch as succeeded"
+                recovery_dispatched_flag=true
+                echo "recovery_dispatched=true" >> "$GITHUB_OUTPUT"
+                if [ -n "${controller_relay_key:-}" ] && [ -f "$GITHUB_WORKSPACE/.github/scripts/loop_controller.py" ]; then
+                  python3 "$GITHUB_WORKSPACE/.github/scripts/loop_controller.py" confirm-relay \
+                    --key "$controller_relay_key" --status dispatched --successor-run-id "$successor_id" --now "$(date +%s)" >/dev/null 2>&1 \
+                    || echo "::warning::could not confirm clean-recovery successor handoff in loop controller state"
+                fi
+                return 0
+              fi
+              if [ "$live_ok" != "1" ]; then
+                echo "::warning::clean recovery dispatch failed and run list unavailable (API 403/transient); refusing blind fallback relay (fail-closed)"
+                recovery_dispatch_uncertain=true
+                echo "recovery_dispatch_uncertain=true" >> "$GITHUB_OUTPUT"
+                return 1
+              fi
+              echo "::warning::clean recovery dispatch failed; no successor found, falling back to the normal round policy"
               return 1
             fi
             gh variable set CI_RECOVERY_LAST_AT --body "$now" --repo "$repo" >/dev/null 2>&1 || true
+            recovery_dispatched_flag=true
             echo "recovery_dispatched=true" >> "$GITHUB_OUTPUT"
+            if [ -n "${controller_relay_key:-}" ] && [ -f "$GITHUB_WORKSPACE/.github/scripts/loop_controller.py" ]; then
+              python3 "$GITHUB_WORKSPACE/.github/scripts/loop_controller.py" confirm-relay \
+                --key "$controller_relay_key" --status dispatched --now "$(date +%s)" >/dev/null 2>&1 \
+                || echo "::warning::could not confirm clean-recovery dispatch in loop controller state"
+            fi
             echo "::notice::dispatched clean-room CI recovery: $why"
             return 0
           }
@@ -1735,7 +2033,7 @@ jobs:
               if [ "$round_success" = "true" ]; then
                 gh variable set CI_FAIL_STREAK --body 0 --repo "$repo" >/dev/null 2>&1 || true
               fi
-              gh variable set CI_LOOP_PAUSED --body true --repo "$repo" >/dev/null 2>&1 || true
+              idle_pause_requested=true
               echo "idle_round_limit=true" >> "$GITHUB_OUTPUT"
               echo "::notice::no active bot session for the idle threshold; CI_LOOP_PAUSED=true, no successor"
               start_snapshot
@@ -1767,8 +2065,7 @@ jobs:
             next=$((cur + 1))
             if gh variable set CI_FAIL_STREAK --body "$next" --repo "$repo" >/dev/null 2>&1; then
               if [ "$next" -ge 3 ]; then
-                gh variable set CI_LOOP_PAUSED --body true --repo "$repo" >/dev/null 2>&1 || true
-                echo "::error::watcher ended the round; $next consecutive rounds without a successful round; CI_LOOP_PAUSED=true, no successor"
+                echo "::error::watcher ended the round; $next consecutive rounds without a successful round; controller pause policy applies; no successor"
               else
                 allow=true
                 echo "::notice::watcher ended the round; CI_FAIL_STREAK=$next/3, will relay a fresh round"
@@ -1804,8 +2101,7 @@ jobs:
               next=$((cur + 1))
               if gh variable set CI_FAIL_STREAK --body "$next" --repo "$repo" >/dev/null 2>&1; then
                 if [ "$next" -ge 3 ]; then
-                  gh variable set CI_LOOP_PAUSED --body true --repo "$repo" >/dev/null 2>&1 || true
-                  echo "::error::three consecutive rounds without a healthy turn (last: silent exit 0); CI_LOOP_PAUSED=true, no successor"
+                  echo "::error::three consecutive rounds without a healthy turn (last: silent exit 0); controller pause policy applies; no successor"
                 else
                   allow=true
                   echo "::notice::silent exit without a healthy turn; CI_FAIL_STREAK=$next/3, will relay a fresh round"
@@ -1849,8 +2145,7 @@ jobs:
               next=$((cur + 1))
               if gh variable set CI_FAIL_STREAK --body "$next" --repo "$repo" >/dev/null 2>&1; then
                 if [ "$next" -ge 3 ]; then
-                  gh variable set CI_LOOP_PAUSED --body true --repo "$repo" >/dev/null 2>&1 || true
-                  echo "::error::three consecutive failed/skipped runs (last outcome=$outcome); CI_LOOP_PAUSED=true, no successor"
+                  echo "::error::three consecutive failed/skipped runs (last outcome=$outcome); controller pause policy applies; no successor"
                 else
                   allow=true
                   echo "run outcome=$outcome; CI_FAIL_STREAK=$next/3, will retry"
@@ -1886,12 +2181,10 @@ jobs:
               echo "cancelled_successor=$cancelled_successor" >> "$GITHUB_OUTPUT"
               echo "::notice::run cancelled but successor run $cancelled_successor is already queued/in_progress; leaving CI_LOOP_PAUSED unchanged and suppressing relay"
             else
-              gh variable set CI_LOOP_PAUSED --body true --repo "$repo" >/dev/null 2>&1 || true
-              echo "::notice::run cancelled by operator; CI_LOOP_PAUSED=true, no successor"
+              echo "::notice::run cancelled by operator; controller pause policy applies; no successor"
             fi
           else
-            gh variable set CI_LOOP_PAUSED --body true --repo "$repo" >/dev/null 2>&1 || true
-            echo "::notice::unexpected outcome=$outcome; paused the loop and suppressing relay"
+            echo "::notice::unexpected outcome=$outcome; controller pause policy applies; no successor"
           fi
           # R2766: catch-all for deferred quota paths that never reach an
           # early exit (e.g. outcome=success with quota evidence). Idempotent.
@@ -2128,11 +2421,19 @@ jobs:
         # operator stop issued while this run was in flight must win over relay.
         if: always() && github.event.inputs.smoke != 'true' && steps.lock.outputs.acquired == 'true' && steps.failure_guard.outputs.allow_relay == 'true'
         env:
+          GH_TOKEN: ${{ secrets.CROSS_PAT }}
+          SESSIONS_REPO: ${{ vars.SESSIONS_REPO || 'Hi0721yep/ocs' }}
           R2651_REPO: ${{ github.repository }}
           R2651_RUN_OUTCOME: ${{ steps.run_opencode.outcome }}
           R2651_RELAY_DELAY: ${{ steps.failure_guard.outputs.relay_delay }}
           R2651_RESTORE_OUTCOME: ${{ steps.restore_ws.outcome }}
           R2651_RECOVERY: ${{ github.event.inputs.recovery }}
+          R2651_RELAY_KEY: ${{ steps.failure_guard.outputs.relay_key }}
+          R2651_RECOVERY_ID: ${{ steps.failure_guard.outputs.recovery_id }}
+          R2651_CONTROLLER_ACTION: ${{ steps.failure_guard.outputs.controller_action }}
+          CI_CONTROL_STATE_REPO: ${{ vars.CI_CONTROL_STATE_REPO }}
+          CI_CONTROL_STATE_BRANCH: ${{ vars.CI_CONTROL_STATE_BRANCH }}
+          CI_CONTROL_STATE_PATH: ${{ vars.CI_CONTROL_STATE_PATH }}
           SPLIT_SIZE: ${{ inputs.split_size }}
           ROLLOVER_ON_429: ${{ vars.ROLLOVER_ON_429 || '1' }}
         run: |
@@ -2144,99 +2445,10 @@ jobs:
             echo "::notice::CI_LOOP_PAUSED=true (live); operator stopped the loop, suppressing relay"
             exit 0
           fi
-          # R2766 (operator: "为什么429换会话不会自动触发了"): even after the
-          # writer/snapshot ordering fix, the successor restores the env-sync
-          # branch at boot. If we dispatch before the run-end snapshot has
-          # pushed, it clones the PREVIOUS branch tip and the request is gone
-          # (2026-11-17 10:46: relay at :10, old run's push at :25 → successor
-          # restored the 10:44 branch; no automatic switch). Wait for the
-          # snapshot only while a request the bridge can actually consume is
-          # pending; waiting/orphan requests must not add this tail to every
-          # round (same gate as select-egress/run-opencode).
-          . "$GITHUB_WORKSPACE/.github/scripts/rollover-pending.sh"
-          rollover_pending=0
-          if [ -d "$HOME/.config/opencode/rollover-requests" ]; then
-            while IFS= read -r _rf; do
-              if rollover_request_actionable "$_rf"; then
-                rollover_pending=1
-                break
-              fi
-            done < <(find "$HOME/.config/opencode/rollover-requests" -maxdepth 1 -name 'ses_*.json' -mmin -1440 2>/dev/null)
-          fi
-          if [ "$rollover_pending" = 1 ]; then
-            # R2766: one shared fallback for "no background snapshot" and for
-            # "pid file exists but the runner killed the job before it wrote a
-            # status". Both must persist the request before relay; the `synced`
-            # marker keeps the later Snapshot step from pushing a second
-            # generation over the successor's boot snapshot.
-            run_sync_snapshot() {
-              echo "::warning::actionable rollover request pending but no completed run-end snapshot; running the snapshot synchronously before relay"
-              snap_log="$RUNNER_TEMP/snapshot-env.log"
-              bash -e "$GITHUB_WORKSPACE/.github/scripts/snapshot-environment.sh" >"$snap_log" 2>&1
-              snap_rc=$?
-              tail -8 "$snap_log" | sed 's/^/  snapshot: /'
-              echo "$snap_rc" > "$RUNNER_TEMP/snapshot-env.rc"
-              : > "$RUNNER_TEMP/snapshot-env.synced"
-              if [ "$snap_rc" != 0 ]; then
-                echo "::warning::synchronous rollover snapshot rc=$snap_rc; the request is not durably stored"
-              fi
-            }
-            pidf="$RUNNER_TEMP/snapshot-env.pid"
-            durable="$RUNNER_TEMP/snapshot-env.durable"
-            if [ -f "$pidf" ]; then
-              pid=$(cat "$pidf" 2>/dev/null || true)
-              waited=0
-              # R2766: the env-sync push runs first inside snapshot-environment;
-              # the release packaging/upload that follows cannot change whether
-              # the request is durable, so stop waiting at the marker instead of
-              # at process exit (keeps the quota-round gap as short as safe).
-              while [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null \
-                    && [ ! -f "$durable" ] && [ "$waited" -lt 300 ]; do
-                sleep 1
-                waited=$((waited + 1))
-              done
-              if [ -f "$durable" ]; then
-                if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-                  echo "actionable rollover request pending; env-sync branch became durable after ${waited}s (snapshot packaging continues in the background)"
-                else
-                  rc=$(cat "$RUNNER_TEMP/snapshot-env.rc" 2>/dev/null || echo missing)
-                  if [ "$rc" = "missing" ]; then
-                    # The push is already durable but the runner killed the job
-                    # before it wrote a status. Do not rerun the snapshot later:
-                    # a post-relay push could overwrite the successor's boot
-                    # snapshot. The release tail is skipped for this round.
-                    echo "::warning::env-sync is durable but the snapshot process died before writing a status; keeping the durable push and skipping the release tail"
-                    echo 0 > "$RUNNER_TEMP/snapshot-env.rc"
-                    : > "$RUNNER_TEMP/snapshot-env.synced"
-                  else
-                    echo "actionable rollover request pending; env-sync branch became durable after ${waited}s (rc=$rc)"
-                    if [ "$rc" != 0 ]; then
-                      echo "::warning::snapshot rc=$rc after a durable env-sync push; the rollover request is still stored"
-                    fi
-                  fi
-                fi
-              elif [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-                echo "::warning::actionable rollover request pending but the run-end snapshot is still running after ${waited}s; the successor may restore an env without the request"
-              else
-                rc=$(cat "$RUNNER_TEMP/snapshot-env.rc" 2>/dev/null || echo missing)
-                [ -f "$RUNNER_TEMP/snapshot-env.log" ] && tail -8 "$RUNNER_TEMP/snapshot-env.log" | sed 's/^/  snapshot: /'
-                # R2766: no durable marker means the env-sync branch was NOT
-                # updated, regardless of the process status. rc=0 can still be
-                # the release-package fallback (lock contention), and restore
-                # prefers the branch — retry before relay instead of losing the
-                # request. run_sync_snapshot writes its own rc/synced markers.
-                if [ "$rc" != "missing" ] && [ "$rc" != 0 ]; then
-                  echo "::warning::run-end snapshot rc=$rc; the rollover request is not durably stored"
-                fi
-                echo "actionable rollover request pending; waited ${waited}s but the env-sync branch is not durable; retrying synchronously"
-                run_sync_snapshot
-              fi
-            elif [ "${R2651_RESTORE_OUTCOME:-}" = "success" ] && [ "${R2651_RECOVERY:-}" != "true" ]; then
-              run_sync_snapshot
-            else
-              echo "::warning::actionable rollover request pending but no snapshot was taken this round (restore=${R2651_RESTORE_OUTCOME:-?} recovery=${R2651_RECOVERY:-0}); the successor may restore an env without the request"
-            fi
-          fi
+          # R4067: a recovery intent is durable in controller state, and the
+          # successor's prepare step materializes it into $HOME AFTER restore.
+          # Relay therefore does not wait for env-sync/snapshot durability.
+          echo "recovery intent durability is owned by loop controller state; no env-sync wait before relay (action=${R2651_CONTROLLER_ACTION:-?} recovery=${R2651_RECOVERY_ID:-none})"
           echo "Relaying next run (run_opencode outcome=${R2651_RUN_OUTCOME})."
           relay_delay="${R2651_RELAY_DELAY:-}"
           if [ -n "$relay_delay" ] && [ "$relay_delay" -gt 0 ] 2>/dev/null; then
@@ -2290,6 +2502,8 @@ jobs:
             exit 0
           fi
           relayed=0
+          relay_uncertain=false
+          relay_successor_id=""
           for attempt in 1 2 3; do
             # R2579: never inherit the repository default branch. It was once
             # repointed at an old commit branch, silently pinning every relayed
@@ -2302,7 +2516,34 @@ jobs:
               break
             fi
             echo "$out"
-            echo "::warning::relay attempt $attempt failed; not re-enabling a disabled workflow"
+            # R4067: a failed CLI call may still have been accepted. Before
+            # retrying, check whether a successor is already queued/in flight
+            # (excluding this run). If that cannot be verified, fail closed
+            # instead of risking a duplicate dispatch.
+            echo "::warning::relay attempt $attempt failed; checking whether the dispatch was accepted"
+            live_ok=0
+            successor_live=0
+            successor_id=""
+            if live_after=$(gh run list --repo "$repo" --workflow iterate.yml --limit 20 \
+                 --json databaseId,status 2>/dev/null) \
+               && successor_id=$(printf '%s' "$live_after" | jq -r --arg self "${GITHUB_RUN_ID:-}" '
+                    [ .[] | select((.databaseId|tostring) != $self)
+                      | select(.status == "in_progress" or .status == "queued" or .status == "pending" or .status == "waiting" or .status == "requested")
+                      | .databaseId ] | first // empty' 2>/dev/null); then
+              live_ok=1
+              [ -n "$successor_id" ] && successor_live=1
+            fi
+            if [ "$successor_live" = "1" ]; then
+              echo "relay: successor $successor_id already queued after failed dispatch output; treating dispatch as succeeded"
+              relayed=1
+              relay_successor_id="$successor_id"
+              break
+            fi
+            if [ "$live_ok" != "1" ]; then
+              echo "::warning::relay dispatch failed and run list unavailable (API 403/transient); refusing blind duplicate dispatch (fail-closed)"
+              relay_uncertain=true
+              break
+            fi
             sleep 5
           done
           if [ "$relayed" = "1" ]; then
@@ -2310,8 +2551,33 @@ jobs:
           else
             echo "relayed=false" >> "$GITHUB_OUTPUT"
           fi
+          relay_key="${R2651_RELAY_KEY:-}"
+          if [ -n "$relay_key" ] && [ -f "$GITHUB_WORKSPACE/.github/scripts/loop_controller.py" ]; then
+            if [ "$relayed" = "1" ]; then
+              if [ -n "$relay_successor_id" ]; then
+                python3 "$GITHUB_WORKSPACE/.github/scripts/loop_controller.py" confirm-relay \
+                  --key "$relay_key" --status dispatched --successor-run-id "$relay_successor_id" --now "$(date +%s)" \
+                  || echo "::warning::could not confirm relay idempotency key $relay_key (controller state remains claimed)"
+              else
+                python3 "$GITHUB_WORKSPACE/.github/scripts/loop_controller.py" confirm-relay \
+                  --key "$relay_key" --status dispatched --now "$(date +%s)" \
+                  || echo "::warning::could not confirm relay idempotency key $relay_key (controller state remains claimed)"
+              fi
+            elif [ "$relay_uncertain" = "true" ]; then
+              echo "::warning::relay outcome uncertain; leaving idempotency key $relay_key claimed (no duplicate dispatch)"
+            else
+              python3 "$GITHUB_WORKSPACE/.github/scripts/loop_controller.py" confirm-relay \
+                --key "$relay_key" --status failed --now "$(date +%s)" \
+                || echo "::warning::could not confirm relay idempotency key $relay_key (controller state remains claimed)"
+            fi
+          fi
           if [ "$relayed" != "1" ]; then
-            echo "::error::relay failed after 3 attempts; no successor queued"
+            if [ "$relay_uncertain" = "true" ]; then
+              echo "relay_uncertain=true" >> "$GITHUB_OUTPUT"
+              echo "::error::relay dispatch outcome could not be verified (API 403/transient); fail-closed with no duplicate dispatch"
+            else
+              echo "::error::relay failed after 3 attempts; no successor queued"
+            fi
             exit 1
           fi
 
@@ -2356,6 +2622,11 @@ jobs:
           R2651_RECOVERY_DISPATCHED: ${{ steps.failure_guard.outputs.recovery_dispatched }}
           R2651_EXIT_CODE: ${{ steps.run_opencode.outputs.exit_code }}
           R2651_CANCELLED_SUCCESSOR: ${{ steps.failure_guard.outputs.cancelled_successor }}
+          R2651_CONTROLLER_PAUSED: ${{ steps.failure_guard.outputs.controller_paused }}
+          R2651_CONTROLLER_REASON: ${{ steps.failure_guard.outputs.controller_reason }}
+          R2651_CONTROLLER_ACTION: ${{ steps.failure_guard.outputs.controller_action }}
+          R2651_RECOVERY_ID: ${{ steps.failure_guard.outputs.recovery_id }}
+          R2651_NO_PROGRESS_STREAK: ${{ steps.failure_guard.outputs.no_progress_streak }}
           R2651_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set +e
@@ -2364,6 +2635,11 @@ jobs:
           cancelled_successor="${R2651_CANCELLED_SUCCESSOR:-}"
           relay_out="${R2651_RELAY_OUTCOME:-}"
           recovery_dispatched="${R2651_RECOVERY_DISPATCHED:-}"
+          controller_paused="${R2651_CONTROLLER_PAUSED:-}"
+          controller_reason="${R2651_CONTROLLER_REASON:-}"
+          controller_action="${R2651_CONTROLLER_ACTION:-}"
+          recovery_id="${R2651_RECOVERY_ID:-}"
+          no_progress_streak="${R2651_NO_PROGRESS_STREAK:-}"
           watcher="${R2651_WATCHER_STOP:-}"
           select_failed="${R2651_SELECT_FAILED:-}"
           select_reason="${R2651_SELECT_REASON:-}"
@@ -2485,6 +2761,14 @@ jobs:
           elif [ "$paused" = "true" ]; then
             reason="已暂停（relay 让路）"
           fi
+          # The controller's pause is authoritative and must carry an
+          # actionable reason (redacted session, owner/route state, attempts).
+          if [ "$controller_paused" = "true" ] && [ -n "$controller_reason" ]; then
+            reason="控制器暂停（action=${controller_action:-pause} recovery=${recovery_id:-none} no_progress=${no_progress_streak:-?}）：${controller_reason}"
+          elif [ "$controller_action" = "hold" ] && [ -n "$controller_reason" ] \
+               && [ "$window_limit" != "true" ] && [ "$budget_limit" != "true" ]; then
+            reason="控制器阻断（action=hold recovery=${recovery_id:-none}）：${controller_reason}"
+          fi
           # R3975: the budget hold overwrites `原因：` with the recovery hint,
           # which used to hide why the round actually ended. Keep that line and
           # add the shared round-end reason (`本轮结束原因：`) for budget/window
@@ -2600,10 +2884,10 @@ jobs:
         env:
           SPLIT_SIZE: ${{ inputs.split_size }}
         run: |
-          # R2766: the relay step takes the snapshot synchronously when a
-          # rollover request is pending and the background job disappeared.
-          # Reuse that result; pushing a second generation after the successor
-          # boots could overwrite its boot snapshot with stale state.
+          # R2766/R4067: relay no longer starts a synchronous fallback snapshot
+          # or waits for snapshot-env.durable. Keep reusing a pre-synced result
+          # if a legacy step wrote it; never push a second generation after the
+          # successor boots and overwrite its boot snapshot with stale state.
           if [ -f "$RUNNER_TEMP/snapshot-env.synced" ]; then
             [ -f "$RUNNER_TEMP/snapshot-env.log" ] && cat "$RUNNER_TEMP/snapshot-env.log"
             exit "$(cat "$RUNNER_TEMP/snapshot-env.rc" 2>/dev/null || echo 1)"
