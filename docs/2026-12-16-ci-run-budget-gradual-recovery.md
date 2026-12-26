@@ -1,6 +1,6 @@
-# CI 运行预算：渐进恢复、余额无上限与轮末自我接力（R3916 → R3952 → R3988 → R3989 → R4033 → R4039）
+# CI 运行预算：渐进恢复、余额无上限与轮末自我接力（R3916 → R3952 → R3988 → R3989 → R4033 → R4039 → R4067）
 
-日期：2026-12-16（R3916）；2026-12-17 更新（R3946 → R3952）；2026-12-21 更新（R3988 预算参数去硬编码；R3989 自动启动时段参数化与窗口停止卡动态文案）；2026-12-24 更新（R4033 账户余额不设容量上限、可跨天累计，单轮仍限 90 分钟；R4039 轮末早停自我接力）
+日期：2026-12-16（R3916）；2026-12-17 更新（R3946 → R3952）；2026-12-21 更新（R3988 预算参数去硬编码；R3989 自动启动时段参数化与窗口停止卡动态文案）；2026-12-24 更新（R4033 账户余额不设容量上限、可跨天累计，单轮仍限 90 分钟；R4039 轮末早停自我接力）；2026-12-26 更新（R4067 控制面接入：预算/窗口闸门与 controller 动作分层）
 
 ## 现行规则（R3952/R4033/R4039）
 
@@ -200,12 +200,24 @@ CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github
 - 真实暂停原因（空闲超时、连续 3 次失败、运营者暂停）与
   `CI_LOOP_PAUSED=true` 保持优先，不会被预算卡覆盖（`budget_limit` 只在
   `allow=true` 被预算闸抑制时置位）。
+- **R4067 分层**：预算/窗口闸门与 loop controller 独立叠加。预算余额再大也
+  不能绕过 controller 的 `paused` 权威状态或 quota no-progress/recovery
+  attempts 上限；反之 controller 返回 `relay/recover/retry/retry_infra` 后，
+  仍需通过启动窗口/预算门槛才能实际派发。预算不足/窗口 hold 不修改
+  controller 的 recovery 计数、no_progress 或活跃 recovery intent（仅以
+  `prestart-hold`/workflow hold 抑制本轮）。只有 controller 动作明确为
+  `pause` 且 `pause_loop=true` 时才写 `CI_LOOP_PAUSED=true`；瞬时状态后端
+  不可用是 fail-closed `hold`，不写成永久暂停。
 - `watchdog.yml` 每 10 分钟检查：普通自动派发使用 `--mode auto`
   （需攒满 90m）并派发 `start_source=auto`；检测到主 Bot `/start` 时
-  使用 `--mode user`（需至少 30m）并派发 `start_source=user`。预算不足
-  时打印 `next_at` 并跳过 dispatch，不写 `CI_LOOP_PAUSED`。普通 tick
-  先过自动启动时段闸（`allowed=false` 或 helper 缺失/失败/非法即
-  干净跳过），`/start` 用户启动只绕过时段闸，预算闸继续生效。
+  使用 `--mode user`（需至少 30m）并派发 `start_source=user`。预算检查
+  通过后再读 `loop_controller.py status --watchdog --repair-expired`：
+  controller 不可用告警退出，`paused` 时普通 tick 跳过；`/start` 可显式
+  恢复 paused controller（随后 iterate Resume 步骤 `resume`）。派发失败先
+  验证是否已有活跃 successor，无法验证不重复派发。预算不足时打印
+  `next_at` 并跳过 dispatch，不写 `CI_LOOP_PAUSED`。普通 tick 先过自动
+  启动时段闸（`allowed=false` 或 helper 缺失/失败/非法即干净跳过），`/start`
+  用户启动只绕过时段闸，预算闸继续生效。
 
 ## Workflow 接线
 
@@ -237,15 +249,28 @@ CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github
    先过启动时段闸再过预算闸，窗口关闭/异常只发 `window_*` 字段。
    R4039：预算闸读取 finalize 的 `self_relay_available`，`budget_self_relay`
    时不抑制接力；clean recovery 仍受冷启动 `budget_exhausted` 约束。
-6. `maybe_dispatch_recovery` 在窗口关闭/异常或预算耗尽时不派发
-   clean recovery（窗口优先），真实暂停优先于窗口标记。
-7. relay 在退避等待后、派发前二次检查启动时段；关闭/异常时输出
+   **R4067**：预start窗口/预算 hold 时设置 `controller_hold=true` 跳过本轮
+   decide（不修改 controller 状态）；否则先 `round_outcome.py build-legacy`
+   生成/校验 outcome，再调 `loop_controller.py decide`；`allow_relay` 只由
+   已提交的 controller 动作授权，预算/窗口闸门仍在其上做最终抑制。
+6. `Prepare loop controller recovery` 在 restore 之后、Select egress/OpenCode
+   之前调用 `loop_controller.py prepare`：消费/物化活跃 recovery intent 并写
+   ack，清理 stale 请求；状态不可用、暂停、过期或超限时拒绝启动本轮。恢复轮
+   仍跳过 run-end 快照（R2755）。（R4067）
+7. `maybe_dispatch_recovery` 在窗口关闭/异常或预算耗尽时不派发
+   clean recovery（窗口优先），真实暂停优先于窗口标记；R4067 起仅当
+   controller action 为 `retry`/`retry_infra` 时才允许派发，派发失败先验证
+   后继，无法验证 fail-closed。
+8. relay 在退避等待后、派发前二次检查启动时段；关闭/异常时输出
    `relayed=false` + `window_limit/window_resume_at/window_error` 并
-   正常退出（`Notify loop stop` 合并这些标记显示等待时段卡）。
-8. relay 与 clean recovery 派发均带 `start_source=auto`；relay 后继按
+   正常退出（`Notify loop stop` 合并这些标记显示等待时段卡）。R4067 起 relay
+   不再等待 `snapshot-env.durable`/env-sync 锁收尾；派发失败先查活跃
+   successor，无法验证则 fail-closed；成功/失败/不确定按规则写
+   `confirm-relay`。
+9. relay 与 clean recovery 派发均带 `start_source=auto`；relay 后继按
    `--mode relay`（`self_relay_min_start`）预留，clean recovery 仍按
    冷启动 `--mode auto`（90m）判定。
-9. `stale-run-guard.sh` 的替换派发同样带 `start_source=auto`，且仅在
+10. `stale-run-guard.sh` 的替换派发同样带 `start_source=auto`，且仅在
    上下文为 supersede 时先检查启动时段；关闭/缺失/失败/非法输出时
    不派发替换并 `emit false`（fail-closed idle）。
 
@@ -260,6 +285,9 @@ CI_RUN_BUDGET_START_MODE: ${{ github.event_name == 'workflow_dispatch' && github
   打印提示并跳过 dispatch；`/start` 用户启动打印绕过时段闸但继续走
   预算检查。`dispatch_src` 决定 `start_source`（普通 `auto`，`/start`
   为 `user`）。预算检查在 dispatch 之前，失败/不足不派发也不暂停循环。
+  预算/窗口与 controller 状态均通过后才 dispatch：controller 状态读取最多
+  尝试 3 次，不可用告警退出；`paused` 时普通 tick 跳过、`/start` 作为显式
+  恢复继续；派发失败先验证活跃 successor，无法验证不重复派发（R4067）。
 
 ## 验证
 
@@ -309,5 +337,6 @@ R3989 增自定义时段/乱序归一/单时段跨日/非法配置 fail-closed�
 动态生成窗口文案的静态锁；
 `run-budget.test.sh` / `stale-run-guard.test.sh` / `tg-start-wake.test.sh`
 补充 window 与预算隔离、supersede 门禁与 `/start` 绕过的动态/静态验证；
-`relay-snapshot-wait.test.sh` 动态验证自动接力在窗口关闭时不补拍、不派发，
-输出 `relayed=false/window_limit/window_resume_at` 并正常退出。
+`relay-snapshot-wait.test.sh` 动态验证自动接力（R4067 起不再等待/调用快照）
+在窗口关闭时输出 `relayed=false/window_limit/window_resume_at` 并正常退出、
+不派发且不确认 relay key，以及正常派发/成功后继验证/`confirm-relay` 语义。
